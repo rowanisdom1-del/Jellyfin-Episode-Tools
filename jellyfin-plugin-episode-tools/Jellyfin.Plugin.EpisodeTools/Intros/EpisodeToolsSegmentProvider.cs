@@ -91,6 +91,11 @@ public sealed class EpisodeToolsSegmentProvider : IMediaSegmentProvider
                 return Task.FromResult<IReadOnlyList<MediaSegmentDto>>(results);
             }
 
+            // Per-show skip-segment filter: "" or "all" = everything, "intros" = intros only,
+            // "intros+outros" = intros + outros. Recap/preview always pass (they are chapter-
+            // derived and never need fingerprinting).
+            var skipMode = GetSkipModeForPath(path);
+
             var intro = IntrosRunner.LoadResults().FirstOrDefault(i =>
                 string.Equals(i.File, path, StringComparison.OrdinalIgnoreCase));
             if (intro is null)
@@ -117,7 +122,7 @@ public sealed class EpisodeToolsSegmentProvider : IMediaSegmentProvider
                 endTicks = Math.Min(endTicks, item.RunTimeTicks.Value - 1);
             }
 
-            if (startTicks < endTicks)
+            if (startTicks < endTicks && (skipMode == "all" || skipMode == "" || skipMode == "intros" || skipMode == "intros+outros"))
             {
                 var hasIntro = false;
                 foreach (var existing in request.ExistingSegments)
@@ -147,7 +152,8 @@ public sealed class EpisodeToolsSegmentProvider : IMediaSegmentProvider
             // Outros/credits (F2): published only while the setting is on, so turning it
             // off stops new segments without touching stored ones.
             var detectOutros = (Plugin.Instance?.Configuration?.DetectOutros).GetValueOrDefault(false);
-            if (detectOutros && intro.OutroStart is { } outroStart && intro.OutroEnd is { } outroEnd &&
+            if (detectOutros && (skipMode == "all" || skipMode == "" || skipMode == "intros+outros") &&
+                intro.OutroStart is { } outroStart && intro.OutroEnd is { } outroEnd &&
                 outroEnd - outroStart >= 1)
             {
                 var outroStartTicks = (long)(outroStart * TimeSpan.TicksPerSecond);
@@ -180,6 +186,84 @@ public sealed class EpisodeToolsSegmentProvider : IMediaSegmentProvider
                             Type = MediaSegmentType.Outro,
                             StartTicks = outroStartTicks,
                             EndTicks = outroEndTicks
+                        });
+                    }
+                }
+            }
+
+            // Recap/preview chapters: published from scanner results regardless of DetectOutros,
+            // since they are chapter-derived and never need fingerprinting.
+            if (intro.RecapStart is { } recapStart && intro.RecapEnd is { } recapEnd &&
+                recapEnd - recapStart >= 1)
+            {
+                var recapStartTicks = (long)(recapStart * TimeSpan.TicksPerSecond);
+                var recapEndTicks = (long)(recapEnd * TimeSpan.TicksPerSecond);
+                if (item?.RunTimeTicks is > 0)
+                {
+                    recapEndTicks = Math.Min(recapEndTicks, item.RunTimeTicks.Value - 1);
+                }
+
+                if (recapStartTicks < recapEndTicks)
+                {
+                    var hasRecap = false;
+                    foreach (var existing in request.ExistingSegments)
+                    {
+                        if (existing.Type == MediaSegmentType.Recap &&
+                            Math.Abs(existing.StartTicks - recapStartTicks) < TimeSpan.TicksPerSecond &&
+                            Math.Abs(existing.EndTicks - recapEndTicks) < TimeSpan.TicksPerSecond)
+                        {
+                            hasRecap = true;
+                            break;
+                        }
+                    }
+
+                    if (!hasRecap)
+                    {
+                        results.Add(new MediaSegmentDto
+                        {
+                            Id = StableId(path, "Recap"),
+                            ItemId = request.ItemId,
+                            Type = MediaSegmentType.Recap,
+                            StartTicks = recapStartTicks,
+                            EndTicks = recapEndTicks
+                        });
+                    }
+                }
+            }
+
+            if (intro.PreviewStart is { } previewStart && intro.PreviewEnd is { } previewEnd &&
+                previewEnd - previewStart >= 1)
+            {
+                var previewStartTicks = (long)(previewStart * TimeSpan.TicksPerSecond);
+                var previewEndTicks = (long)(previewEnd * TimeSpan.TicksPerSecond);
+                if (item?.RunTimeTicks is > 0)
+                {
+                    previewEndTicks = Math.Min(previewEndTicks, item.RunTimeTicks.Value - 1);
+                }
+
+                if (previewStartTicks < previewEndTicks)
+                {
+                    var hasPreview = false;
+                    foreach (var existing in request.ExistingSegments)
+                    {
+                        if (existing.Type == MediaSegmentType.Preview &&
+                            Math.Abs(existing.StartTicks - previewStartTicks) < TimeSpan.TicksPerSecond &&
+                            Math.Abs(existing.EndTicks - previewEndTicks) < TimeSpan.TicksPerSecond)
+                        {
+                            hasPreview = true;
+                            break;
+                        }
+                    }
+
+                    if (!hasPreview)
+                    {
+                        results.Add(new MediaSegmentDto
+                        {
+                            Id = StableId(path, "Preview"),
+                            ItemId = request.ItemId,
+                            Type = MediaSegmentType.Preview,
+                            StartTicks = previewStartTicks,
+                            EndTicks = previewEndTicks
                         });
                     }
                 }
@@ -251,6 +335,37 @@ public sealed class EpisodeToolsSegmentProvider : IMediaSegmentProvider
         {
             _logger.LogDebug(ex, "[Episode Tools] chapter fallback classification failed for {Path}.", item.Path);
             return null;
+        }
+    }
+
+    /// <summary>
+    /// Returns the per-show skip-segment mode for a file path ("" / "all" / "intros" /
+    /// "intros+outros"), derived from the show's folder name matched against ShowPreferences.
+    /// </summary>
+    private static string GetSkipModeForPath(string path)
+    {
+        try
+        {
+            var cfg = Plugin.Instance?.Configuration;
+            if (cfg?.ShowPreferences is null)
+            {
+                return string.Empty;
+            }
+
+            var dir = Path.GetDirectoryName(path) ?? string.Empty;
+            var show = Path.GetFileName(dir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+            if (show.Length == 0)
+            {
+                return string.Empty;
+            }
+
+            var pref = cfg.ShowPreferences.FirstOrDefault(p =>
+                string.Equals(p.Show, show, StringComparison.OrdinalIgnoreCase));
+            return (pref?.SkipSegments ?? string.Empty).Trim().ToLowerInvariant();
+        }
+        catch (Exception)
+        {
+            return string.Empty;
         }
     }
 

@@ -5,3 +5,11 @@ bin/
 obj/
 out/
 *.zip
+
+# Playwright test artifacts
+tests/e2e/test-results/
+tests/e2e/playwright-report/
+
+# E2E local credentials and deps
+tests/e2e/.env
+node_modules/

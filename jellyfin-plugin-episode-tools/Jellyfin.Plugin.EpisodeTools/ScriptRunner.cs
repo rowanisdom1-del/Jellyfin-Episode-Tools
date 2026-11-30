@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net.Http;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Text.Json;
@@ -217,9 +218,10 @@ internal static class ScriptRunner
             total += CountMkvFiles(dir);
         }
 
+        var runType = repairMp4 ? "repair-mp4" : (redo ? "convert-redo" : "convert");
         return RunAsync(
             logger, "bash", "convert_mkv_to_mp4.sh", args, total, progress, cancellationToken,
-            notifyApply: apply, pauseFlagPath: pauseFlagPath);
+            notifyApply: apply, pauseFlagPath: pauseFlagPath, runType: runType);
     }
 
     /// <summary>
@@ -258,6 +260,13 @@ internal static class ScriptRunner
             }
         }
 
+        // Pass settings that affect subcheck results so the cache key includes them.
+        // DropGarbageSubs and DropSignsSongs change which tracks are flagged as problems.
+        args.Add("--drop-garbage-subs");
+        args.Add(cfg.DropGarbageSubs ? "1" : "0");
+        args.Add("--drop-signs-songs");
+        args.Add(cfg.DropSignsSongs ? "1" : "0");
+
         var total = 0;
         foreach (var dir in folders)
         {
@@ -265,7 +274,8 @@ internal static class ScriptRunner
             total += CountVideoFiles(dir);
         }
 
-        return RunAsync(logger, "python3", "subcheck.py", args, total, progress, cancellationToken);
+        return RunAsync(logger, "python3", "subcheck.py", args, total, progress, cancellationToken,
+            notifyApply: true, runType: "subcheck");
     }
 
     /// <summary>
@@ -310,7 +320,61 @@ internal static class ScriptRunner
             total += CountVideoFiles(dir);
         }
 
-        return RunAsync(logger, "python3", "audit.py", args, total, progress, cancellationToken);
+        return RunAsync(logger, "python3", "audit.py", args, total, progress, cancellationToken,
+            notifyApply: true, runType: "audit");
+    }
+
+    /// <summary>
+    /// Runs the subtitle fetcher script to download missing subtitles for a video file.
+    /// </summary>
+    public static Task RunFetchSubsAsync(ILogger logger, string videoPath, string? lang = null, string? show = null,
+        bool force = false, string? dataDir = null, string? sources = null,
+        IProgress<double>? progress = null, CancellationToken cancellationToken = default)
+    {
+        var cfg = GetConfig();
+        var workFolder = Plugin.Instance?.WorkFolder ?? Path.Combine(Path.GetTempPath(), "episode-tools");
+
+        // Use config defaults when not explicitly provided
+        var fetchLang = lang ?? cfg.FetchLanguage;
+        var fetchSources = sources ?? cfg.FetchSources;
+        var fetchMinRating = cfg.FetchMinRating;
+        var fetchConvertToSrt = cfg.SubFetchConvertToSrt;
+
+        // --force is a store_true flag in fetch_subs.py's argparse — pass the flag itself
+        // only when true; a bare "--force false" crashes the parse with unrecognized args.
+        var args = new List<string>
+        {
+            "--path", videoPath,
+            "--lang", fetchLang,
+            "--min-rating", fetchMinRating.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            "--sources", fetchSources
+        };
+        if (force)
+        {
+            args.Add("--force");
+        }
+        if (fetchConvertToSrt)
+        {
+            args.Add("--convert-to-srt");
+        }
+        if (!string.IsNullOrWhiteSpace(show))
+        {
+            args.Add("--show");
+            args.Add(show);
+        }
+        if (!string.IsNullOrWhiteSpace(dataDir))
+        {
+            args.Add("--data-dir");
+            args.Add(dataDir);
+        }
+        else
+        {
+            args.Add("--data-dir");
+            args.Add(workFolder);
+        }
+
+        return RunAsync(logger, "python3", "fetch_subs.py", args, 1, progress ?? new Progress<double>(), cancellationToken,
+            jimakuApiKey: cfg.JimakuApiKey);
     }
 
     /// <summary>
@@ -407,9 +471,10 @@ internal static class ScriptRunner
 
     /// <summary>
     /// Writes the embedded script to disk. The file is replaced in one step, so a script that is
-    /// already running keeps working.
+    /// already running keeps working. Re-extracts when the embedded resource content has changed
+    /// (detected via SHA256 hash comparison).
     /// </summary>
-    private static string ExtractScript(string resourceName)
+    public static string ExtractScript(string resourceName)
     {
         var baseDir = Plugin.Instance?.WorkFolder ?? Path.Combine(Path.GetTempPath(), "episode-tools");
         var dir = Path.Combine(baseDir, "scripts");
@@ -417,27 +482,56 @@ internal static class ScriptRunner
 
         var target = Path.Combine(dir, resourceName);
         var temp = target + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        var hashFile = target + ".hash";
 
+        // Compute hash of embedded resource
+        string embeddedHash;
         using (var stream = typeof(ScriptRunner).Assembly.GetManifestResourceStream(resourceName))
         {
             if (stream is null)
             {
                 throw new InvalidOperationException("The script " + resourceName + " is missing inside the plugin.");
             }
-
-            using var file = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-            stream.CopyTo(file);
+            using var sha256 = SHA256.Create();
+            embeddedHash = Convert.ToHexString(sha256.ComputeHash(stream));
         }
 
-        if (!OperatingSystem.IsWindows())
+        // Check if extracted file exists and hash matches
+        bool shouldExtract = true;
+        if (File.Exists(target) && File.Exists(hashFile))
         {
-            File.SetUnixFileMode(
-                temp,
-                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
-                UnixFileMode.GroupRead | UnixFileMode.OtherRead);
+            var storedHash = File.ReadAllText(hashFile).Trim();
+            if (storedHash == embeddedHash)
+            {
+                shouldExtract = false;
+            }
         }
 
-        File.Move(temp, target, true);
+        if (shouldExtract)
+        {
+            using (var stream = typeof(ScriptRunner).Assembly.GetManifestResourceStream(resourceName))
+            {
+                if (stream is null)
+                {
+                    throw new InvalidOperationException("The script " + resourceName + " is missing inside the plugin.");
+                }
+
+                using var file = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                stream.CopyTo(file);
+            }
+
+            if (!OperatingSystem.IsWindows())
+            {
+                File.SetUnixFileMode(
+                    temp,
+                    UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+                    UnixFileMode.GroupRead | UnixFileMode.OtherRead);
+            }
+
+            File.Move(temp, target, true);
+            File.WriteAllText(hashFile, embeddedHash);
+        }
+
         return target;
     }
 
@@ -450,7 +544,9 @@ internal static class ScriptRunner
         IProgress<double> progress,
         CancellationToken cancellationToken,
         bool notifyApply = false,
-        string? pauseFlagPath = null)
+        string? pauseFlagPath = null,
+        string? runType = null,
+        string? jimakuApiKey = null)
     {
         var scriptPath = ExtractScript(resourceName);
 
@@ -504,6 +600,12 @@ internal static class ScriptRunner
         if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("LANG")))
         {
             psi.Environment["LANG"] = "C.UTF-8";
+        }
+
+        // Pass Jimaku API key via environment variable (not CLI arg) for security
+        if (!string.IsNullOrWhiteSpace(jimakuApiKey))
+        {
+            psi.Environment["JIMAKU_API_KEY"] = jimakuApiKey;
         }
 
         logger.LogInformation("[Episode Tools] Starting: {Interpreter} {Script} {Args}", interpreter, resourceName, string.Join(' ', scriptArgs));
@@ -603,9 +705,9 @@ internal static class ScriptRunner
         progress.Report(100);
         logger.LogInformation("[Episode Tools] {Script} finished.", resourceName);
 
-        if (notifyApply && resourceName == "convert_mkv_to_mp4.sh")
+        if (notifyApply)
         {
-            _ = Task.Run(() => SendWebhookNotificationAsync(logger));
+            _ = Task.Run(() => SendWebhookNotificationAsync(logger, runType, tail));
         }
     }
 
@@ -615,6 +717,8 @@ internal static class ScriptRunner
     /// scheduled scan. Best effort: a missing or busy task is logged and skipped.
     /// </summary>
     private static readonly Regex ConvertedRegex = new(@"(\d+) converted", RegexOptions.Compiled);
+    private static readonly Regex SkippedRegex = new(@"(\d+) skipped", RegexOptions.Compiled);
+    private static readonly Regex FailedRegex = new(@"(\d+) failed", RegexOptions.Compiled);
 
     private static void TryQueueLibraryRefresh(ILogger logger, Queue<string> tail)
     {
@@ -674,10 +778,10 @@ internal static class ScriptRunner
     }
 
     /// <summary>
-    /// Posts a short JSON summary to the configured webhook when a convert run finishes.
+    /// Posts a run summary to the configured webhook when any run finishes.
     /// Failures are logged but never thrown: notifications are best-effort.
     /// </summary>
-    private static async Task SendWebhookNotificationAsync(ILogger logger)
+    private static async Task SendWebhookNotificationAsync(ILogger logger, string? runType, Queue<string> tail)
     {
         try
         {
@@ -687,20 +791,49 @@ internal static class ScriptRunner
                 return;
             }
 
+            string tailText;
+            lock (tail)
+            {
+                tailText = string.Join(" | ", tail);
+            }
+
+            int converted = 0, skipped = 0, failed = 0;
+            var m = ConvertedRegex.Match(tailText);
+            if (m.Success)
+            {
+                converted = int.Parse(m.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture);
+            }
+            var skippedMatch = SkippedRegex.Match(tailText);
+            if (skippedMatch.Success)
+            {
+                skipped = int.Parse(skippedMatch.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture);
+            }
+            var failedMatch = FailedRegex.Match(tailText);
+            if (failedMatch.Success)
+            {
+                failed = int.Parse(failedMatch.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture);
+            }
+
             using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
             var payload = JsonSerializer.Serialize(new
             {
-                eventName = "convert-finished",
+                eventName = "run-finished",
+                runType = runType ?? "task",
                 server = Environment.MachineName,
-                timestamp = DateTimeOffset.UtcNow.ToString("o")
+                timestamp = DateTimeOffset.UtcNow.ToString("o"),
+                converted,
+                skipped,
+                failed
             });
             using var content = new StringContent(payload, Encoding.UTF8, "application/json");
             await client.PostAsync(url, content).ConfigureAwait(false);
-            logger.LogInformation("[Episode Tools] Sent the finish notification to the webhook.");
+            logger.LogInformation(
+                "[Episode Tools] Sent run-finished webhook ({RunType}: {Converted} converted, {Skipped} skipped, {Failed} failed).",
+                runType ?? "task", converted, skipped, failed);
         }
         catch (Exception ex)
         {
-            logger.LogWarning(ex, "[Episode Tools] Could not send the finish notification to the webhook.");
+            logger.LogWarning(ex, "[Episode Tools] Could not send the run-finished webhook.");
         }
     }
 

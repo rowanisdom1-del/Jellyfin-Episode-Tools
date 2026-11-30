@@ -49,22 +49,35 @@ def ts_to_ms(h, m, s, ms):
     return ((int(h) * 60 + int(m)) * 60 + int(s)) * 1000 + int(ms)
 
 
-def ffprobe_streams(path, ffprobe):
-    """Returns the list of subtitle streams: dicts with index, language, title, is_default."""
+def ffprobe_all_streams(path, ffprobe):
+    """ONE ffprobe call per file: every stream with the fields both the subtitle
+    analysis and the mobile Direct-Play check need. Returns the raw stream list
+    (dicts straight from ffprobe JSON) — callers pick their fields.
+
+    Merging the two old calls (subtitle-only + media-only) halves the process
+    spawn count per uncached file, which matters on a Pi where ffprobe startup
+    dominates over the actual probing."""
     try:
         out = subprocess.run(
             [ffprobe, "-v", "error",
              "-show_entries",
-             "stream=index,codec_name,codec_type:stream_tags=language,title:stream_disposition=default",
-             "-select_streams", "s",
+             "stream=index,codec_name,codec_type,codec_tag_string,pix_fmt"
+             ":stream_tags=language,title:stream_disposition=default",
              "-of", "json", path],
             capture_output=True, text=True, timeout=60, check=True).stdout
         data = json.loads(out)
     except Exception:
         return []
+    return data.get("streams", []) or []
 
+
+def subtitle_streams_from(all_streams):
+    """Extracts the subtitle-stream view (index, codec, language, title, default)
+    from the combined ffprobe result."""
     result = []
-    for stream in data.get("streams", []):
+    for stream in all_streams:
+        if stream.get("codec_type") != "subtitle":
+            continue
         tags = stream.get("tags", {}) or {}
         result.append({
             "index": stream.get("index"),
@@ -74,23 +87,6 @@ def ffprobe_streams(path, ffprobe):
             "default": bool((stream.get("disposition") or {}).get("default")),
         })
     return result
-
-
-def ffprobe_media_streams(path, ffprobe):
-    """Every stream with codec/tag/pixel-format info, for the mobile Direct-Play checks.
-    Separate from ffprobe_streams (subtitle-only, richer tag parsing) on purpose: the
-    mobile check costs one extra cheap ffprobe per uncached file."""
-    try:
-        out = subprocess.run(
-            [ffprobe, "-v", "error",
-             "-show_entries",
-             "stream=index,codec_name,codec_type,codec_tag_string,pix_fmt",
-             "-of", "json", path],
-            capture_output=True, text=True, timeout=60, check=True).stdout
-        data = json.loads(out)
-    except Exception:
-        return []
-    return data.get("streams", []) or []
 
 
 def mp4_moov_first(path):
@@ -190,15 +186,25 @@ def check_mobile(path, streams, files, emit, rep):
 
 
 def extract_subtitle_text(path, stream_relative_index, ffmpeg):
-    """Extracts one embedded subtitle track as SRT text (read-only, piped)."""
+    """Extracts one embedded subtitle track as SRT text (read-only, piped).
+    Timeout: 60s hard, then SIGKILL after 15s grace (matches bash timeout -k 15 60)."""
     try:
-        out = subprocess.run(
+        proc = subprocess.Popen(
             [ffmpeg, "-v", "error", "-i", path,
              "-map", f"0:s:{stream_relative_index}", "-f", "srt", "-"],
-            capture_output=True, text=True, timeout=180, check=True).stdout
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            out, _ = proc.communicate(timeout=60)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            try:
+                proc.communicate(timeout=15)
+            except subprocess.TimeoutExpired:
+                pass  # Force-killed; return None
+            return None
+        return out[:MAX_EXTRACT_CUES * 400]
     except Exception:
         return None
-    return out[:MAX_EXTRACT_CUES * 400]
 
 
 def _metrics(cues):
@@ -299,7 +305,7 @@ def find_ffmpeg_tools():
     return tools
 
 
-CACHE_VERSION = 2  # v2 added the mobile Direct-Play checks (invalidates old entries)
+CACHE_VERSION = 4  # v4 added settings-aware cache (DROP_GARBAGE_SUBS, DROP_SIGNS_SONGS)
 CACHE_MTIME_TOLERANCE = 2  # seconds; SMB/NFS write times can differ slightly
 
 
@@ -317,6 +323,11 @@ def load_cache(cache_file):
     return {}
 
 
+def settings_hash(drop_garbage_subs, drop_signs_songs):
+    """Returns a stable hash of the settings that affect subcheck results."""
+    return f"g{1 if drop_garbage_subs else 0}s{1 if drop_signs_songs else 0}"
+
+
 def save_cache(cache_file, files):
     """Writes the cache atomically (tmp + rename); failures are ignored."""
     if not cache_file:
@@ -330,10 +341,12 @@ def save_cache(cache_file, files):
         pass
 
 
-def cache_entry_valid(entry, path):
-    """True when a cached result still matches the file on disk: size + mtime, with the
-    same 2s mtime tolerance the intro fingerprint cache uses for network mounts."""
+def cache_entry_valid(entry, path, expected_settings_hash):
+    """True when a cached result still matches the file on disk AND the settings."""
     if not isinstance(entry, dict):
+        return False
+    # Check settings hash first — if settings changed, invalidate.
+    if entry.get("settings_hash") != expected_settings_hash:
         return False
     try:
         st = os.stat(path)
@@ -352,12 +365,12 @@ def check_episode(path, base, files, tools, report_file, emit, rep):
     """
     problems = 0
 
-    streams = ffprobe_streams(path, tools["ffprobe"])
-    if not streams:
+    all_streams = ffprobe_all_streams(path, tools["ffprobe"])
+    if not all_streams:
         emit("  no subtitle streams (or ffprobe failed)")
         return 0
 
-    text_streams = streams  # image-based tracks are noted during extraction
+    text_streams = subtitle_streams_from(all_streams)  # image-based tracks are noted during extraction
     suspicious = [s for s in text_streams if RE_SUSPICIOUS_TITLE.search(" " + (s["title"] or "") + " ")]
 
     # Describe the tracks.
@@ -399,11 +412,12 @@ def check_episode(path, base, files, tools, report_file, emit, rep):
                     emit(f"  >> {fix.split(' | ')[0]}")
                     rep("SUBFIX", fix)
 
-    # Mobile Direct-Play compatibility (ExoPlayer): one extra ffprobe per uncached
-    # file. Runs before the (slow) subtitle extraction so the mobile findings always
-    # appear, even when extraction times out.
+    # Mobile Direct-Play compatibility (ExoPlayer): reuses the SAME ffprobe result
+    # (all_streams) instead of spawning a second process. Runs before the (slow)
+    # subtitle extraction so the mobile findings always appear, even when
+    # extraction times out.
     problems += check_mobile(
-        path, ffprobe_media_streams(path, tools["ffprobe"]), files, emit, rep)
+        path, all_streams, files, emit, rep)
 
     # Analyse the default track (or the only track).
     targets = [(idx, s) for idx, s in enumerate(text_streams) if s["default"]]
@@ -492,9 +506,17 @@ def main():
     report_file = ""
     i = 0
     folders = []
+    drop_garbage_subs = True
+    drop_signs_songs = True
     while i < len(args):
         if args[i] == "--report" and i + 1 < len(args):
             report_file = args[i + 1]
+            i += 2
+        elif args[i] == "--drop-garbage-subs" and i + 1 < len(args):
+            drop_garbage_subs = args[i + 1] == "1"
+            i += 2
+        elif args[i] == "--drop-signs-songs" and i + 1 < len(args):
+            drop_signs_songs = args[i + 1] == "1"
             i += 2
         else:
             folders.append(args[i])
@@ -518,11 +540,15 @@ def main():
     if not folders:
         folders = ["/mnt/storage/media"]
 
+    # Settings hash is part of the cache key so changing DROP_GARBAGE_SUBS or
+    # DROP_SIGNS_SONGS invalidates affected entries.
+    settings_hash_str = settings_hash(drop_garbage_subs, drop_signs_songs)
+
     # Per-file result cache, stored next to the report (ScriptRunner always puts the
     # report in the plugin work folder). Unchanged files cost one stat per run instead
     # of a full ffprobe + ffmpeg extraction, which is what makes the recurring sweep
     # cheap on low-power servers. Without a report file (manual CLI runs) caching is off.
-    cache_file = (os.path.join(os.path.dirname(os.path.abspath(report_file)), "subcheck-cache.json")
+    cache_file = (os.path.join(os.path.dirname(os.path.abspath(report_file)), f"subcheck-cache-v{CACHE_VERSION}-{settings_hash_str}.json")
                   if report_file else "")
     cache = load_cache(cache_file)
     merged = {}
@@ -547,7 +573,7 @@ def main():
                 rel = os.path.relpath(path, base)
 
                 entry = merged.get(path)
-                if entry is not None and cache_entry_valid(entry, path):
+                if entry is not None and cache_entry_valid(entry, path, settings_hash_str):
                     # Replay the cached stdout block and re-emit the report entries: the
                     # output is identical to a fresh run, only much cheaper.
                     for line in entry.get("lines", []):
@@ -582,6 +608,7 @@ def main():
                         "lines": lines,
                         "reports": reports,
                         "problems": p,
+                        "settings_hash": settings_hash_str,
                     }
                 except OSError:
                     pass

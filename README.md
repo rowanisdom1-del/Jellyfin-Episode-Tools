@@ -1,12 +1,15 @@
 
 # Episode Tools (Jellyfin 12 plugin)
 
+> **4.0.0.0 is in BETA** — feature-complete and CI-tested, but new. Please report issues.
+> Install the **4.0.0.0 beta** release for the new subtitle fetcher (see below).
+
 A Jellyfin plugin that keeps an anime/series library tidy: it renames episodes, losslessly
 remuxes MKV to MP4, repairs wrong subtitle defaults (the classic "opening lyrics instead of
 dialogue" problem), audits the library for duplicates, and reports everything in dashboard
 pages instead of raw logs.
 
-Everything runs under **Dashboard > Scheduled Tasks > Episode Tools** — seven tasks, each
+Everything runs under **Dashboard > Scheduled Tasks > Episode Tools** — nine tasks, each
 with a Run button:
 
 1. **Rename episodes: preview** (changes nothing)
@@ -15,13 +18,16 @@ with a Run button:
 4. **Convert MKV to MP4 (lossless)** — stream copy, no re-encoding, output verified
 5. **Check subtitles** (auto-runs every 3 days) — flags signs/songs/lyrics tracks,
    lyrics-heavy content (♪ ratio) and broken timing (subtitles flashing < 0.8s)
-6. **Re-convert MKV to MP4 (replaces existing .mp4)** — apply new settings/preferences to
+7. **Re-convert MKV to MP4 (replaces existing .mp4)** — apply new settings/preferences to
    already-converted episodes; replaces the old file only after verification
 7. **Audit library** — duplicate episodes (same show/season/episode in multiple files) and
    the largest video files
 8. **Scan intros & outros (fast)** — fingerprints the first and last few minutes of every
    episode, prefers frame-exact embedded chapters (OP/ED markers), votes season-wide on the
    rest, and serves everything as skippable media segments
+9. **Repair MP4s for mobile playback (lossless)** — checks every .mp4 for mobile Direct-Play
+   problems (moov at end, hev1 tag, bin_data streams) and repairs them with a lossless
+   stream-copy re-mux (faststart + hvc1, no re-encoding)
 
 ## Dashboard pages
 
@@ -30,18 +36,21 @@ a left sidebar of tabs, a settings search box, and a sticky Save bar.
 
 | Tab | What you get |
 |---|---|
-| **Settings** | Up to 5 rename folders, up to 5 scan folders, delete-originals, audio-to-AAC, faststart (off = ~2x faster conversion), drop signs/songs tracks, minimum free space guard |
-| **Shows** | Every show with episode counts, .mkv-to-convert count and subtitle languages found — plus **per-show default subtitle and audio language** dropdowns, applied at the next conversion |
+| **Settings** | Up to 5 rename folders, up to 5 scan folders, delete-originals, audio-to-AAC, faststart (off = ~2x faster conversion), drop signs/songs tracks, minimum free space guard, **auto-repair new MP4s** (faststart + hvc1 for mobile Direct Play) |
+| **Shows** | Every show with episode counts, .mkv-to-convert count and subtitle languages found — plus **per-show default subtitle and audio language** dropdowns, applied at the next conversion — plus an **Anime Preset** button that sets Japanese audio (ja) + English dialogue subs (en) for every show in your series folders in one click — plus **Skip segments** dropdown (All / Intros only / Intros+Outros) per show |
 | **Report** | Every .mkv that could not be converted, and exactly why |
-| **Sub Check** | Subtitle problems per episode: default track is a signs/songs/lyrics track, lyrics-heavy content, ultra-short cues |
-| **Intros** | Skippable openings and outros found by the fast scanner: Scan now / Stop, per-show **Scan show** buttons, live progress, a per-season results table with **Source badges** (override / chapter / fingerprint / skipped with the reason), and per-episode **manual override editing** with a whole-season option |
-| **Audit** | Duplicate episodes and the largest files, grouped and readable — with **move to trash + restore** instead of plain delete |
+| **Sub Check** | Subtitle problems per episode: default track is a signs/songs/lyrics track, lyrics-heavy content, ultra-short cues — plus **Fix All Wrong Default Subs** and **Repair All Mobile MP4s** batch buttons that process every finding in the latest report sequentially |
+| **Intros** | Skippable openings, outros, recaps and previews found by the fast scanner: Scan now / Stop, per-show **Scan show** buttons, live progress, a per-season results table with **Source badges** (override / chapter / fingerprint / skipped with the reason), per-episode **manual override editing** with a whole-season option, and **Recap / Preview** columns for chapter-derived segments |
+| **Audit** | Duplicate episodes and the largest files, grouped and readable — with **move to trash + restore** instead of plain delete — plus **dry-run summary** showing what each action would do |
 
 ## What the intro/outro scanner does
 
 - **Chapter-first:** episodes with embedded OP/ED chapters get frame-exact boundaries from
   the container — no fingerprinting, no snapping, and they work even in single-episode
   seasons. Chapterless episodes fall back to fingerprint matching.
+- **Recap and preview chapters:** chapters named "recap", "previously", "preview" or "next
+  episode" are mapped to Jellyfin `MediaSegmentType.Recap` / `MediaSegmentType.Preview` and
+  appear in the Intros table alongside their intro/outro rows.
 - **Consensus voting:** pairwise matches are clustered and voted on season-wide, so recaps,
   OVAs and specials cannot poison the whole season. Episodes with different cold-open
   lengths keep their own coordinates, a chained recap/cold-open is recognized and the real
@@ -91,27 +100,52 @@ as an artifact. To publish a release, push a tag:
 git tag v3.2.0 && git push origin v3.2.0
 ```
 
-The workflow attaches `EpisodeTools_3.2.0.0.zip` to the release. Download from the
+The workflow attaches `EpisodeTools_4.0.0.0.zip` to the release. Download from the
 [Releases page](../../releases).
 
 ## Install
 
-**Docker:** copy the zip's contents into `<config folder>/plugins/EpisodeTools_3.2.0.0/`
+**Plugin catalog (recommended):** Dashboard > Plugins > Repositories > add
+
+```
+https://raw.githubusercontent.com/rowanisdom1-del/Jellyfin-Episode-Tools/main/manifest.json
+```
+
+Then install **Episode Tools** from the catalog and restart Jellyfin.
+
+**Docker:** copy the zip's contents into `<config folder>/plugins/EpisodeTools_4.0.0.0/`
 (the DLL must sit directly in that folder) and restart the container. The container needs
-`python3` for the rename/audit tasks — the official Jellyfin image has ffmpeg bundled.
+`python3` for the rename/audit/fetch tasks — the official Jellyfin image has ffmpeg bundled.
 
 **apt install (Debian):**
 
 ```bash
 sudo apt install unzip acl
-wget https://github.com/<your-user>/<your-repo>/releases/download/v3.2.0/EpisodeTools_3.2.0.0.zip
-sudo mkdir -p /var/lib/jellyfin/plugins/EpisodeTools_3.2.0.0
-sudo unzip -o EpisodeTools_3.2.0.0.zip -d /var/lib/jellyfin/plugins/EpisodeTools_3.2.0.0
-sudo chown -R jellyfin:jellyfin /var/lib/jellyfin/plugins/EpisodeTools_3.2.0.0
+wget https://github.com/rowanisdom1-del/Jellyfin-Episode-Tools/releases/download/v4.0.0.0-beta.1/EpisodeTools_4.0.0.0.zip
+sudo mkdir -p /var/lib/jellyfin/plugins/EpisodeTools_4.0.0.0
+sudo unzip -o EpisodeTools_4.0.0.0.zip -d /var/lib/jellyfin/plugins/EpisodeTools_4.0.0.0
+sudo chown -R jellyfin:jellyfin /var/lib/jellyfin/plugins/EpisodeTools_4.0.0.0
 sudo setfacl -R -m u:jellyfin:rwX /mnt/storage/media
 sudo setfacl -R -d -m u:jellyfin:rwX /mnt/storage/media
 sudo systemctl restart jellyfin
 ```
+
+## Subtitle fetcher (new in 4.0)
+
+The Sub Check dashboard page can fetch external subtitles automatically for episodes
+that have none, or whose embedded default track is broken (lyrics-heavy, broken timing,
+garbage). Four sources, tried in order, all validated with show/character
+fingerprinting before anything is placed:
+
+- **Jimaku** (anime, needs a free API key in plugin settings)
+- **Podnapisi** (keyless)
+- **Subf2m** (keyless, scraping)
+- **OpenSubtitles** (keyless, last resort, quota-aware)
+
+Placed files are sidecars named `Show - S01E02.<lang>.srt` (existing files are never
+overwritten), and `.ass` downloads are converted to plain `.srt` automatically so they
+render at normal subtitle size. An English fallback pass runs for episodes whose
+default (mov_text) track is flagged broken by the sub check.
 
 ## Notes
 
@@ -157,9 +191,40 @@ range finding, like the official plugin), followed by season-wide consensus voti
 bounded silence snap. Outro detection can be turned off in the settings.
 
 Settings (Settings tab): fingerprint window in minutes, parallelism, shortest/longest
-segment, detect outros, outro window.
+segment, detect outros, outro window, auto-repair new MP4s, delete originals, audio-to-AAC,
+faststart, drop signs/songs, drop garbage subs, minimum free space, playback guard, notify webhook.
+
+## Configuration reference (Settings tab)
+
+| Setting | Default | Description |
+|---|---|---|
+| **Series folders (rename)** | 1 | Up to 5 folders containing series (one subfolder per show). Used by rename tasks. |
+| **Scan folders (convert)** | 1 | Up to 5 folders searched recursively for `.mkv` files. Used by convert tasks. |
+| **Delete originals after convert** | Off | Delete each `.mkv` after its `.mp4` passes verification. |
+| **Convert unusual audio to AAC** | On | Re-encode DTS/TrueHD/FLAC to AAC while keeping video lossless. |
+| **Faststart optimize** | On | Move MP4 index (moov) to front for progressive streaming. Off = faster conversion, half the writes. |
+| **Auto-repair new MP4s** | Off | After conversion, probe new `.mp4` and losslessly re-mux if mobile Direct Play would fail (moov at end, hev1 tag, bin_data). Forces faststart on. |
+| **Drop signs/songs subtitle tracks** | On | Drop tracks titled "signs", "songs", "lyrics", "karaoke", "titles" when a dialogue track exists. |
+| **Drop garbage subtitle tracks** | On | Drop tracks that are mostly numbers/ads/OCR junk when a better track exists. Requires `python3`. |
+| **Pause when playback** | On | Pause conversions/scans between files while someone is watching. |
+| **Minimum free space (GB)** | 10 | Skip conversion if less free space on destination. |
+| **Notify webhook URL** | (empty) | POST URL called when convert run finishes (apply mode). Works with ntfy.sh, Discord relay, etc. |
+| **Fingerprint window (minutes)** | 4 | Minutes of audio at start of each episode to fingerprint (1–15). |
+| **Episodes fingerprinted at once** | 2 | Parallel ffmpeg processes (1–8). |
+| **Shortest intro (seconds)** | 15 | Minimum duration for an intro match (1–600). |
+| **Longest intro (seconds)** | 120 | Maximum duration for an intro match (1–900). |
+| **Detect outros** | Off | Enable outro/credits detection pass. |
+| **Outro window (minutes)** | 4 | Minutes of audio at end of each episode to fingerprint for credits (1–15). |
 
 ## Version history
+
+- **4.0.0** — feature round:
+  - **Anime Preset button** (Shows tab): one-click bulk set of Japanese audio (ja) + English dialogue subs (en) + English fallback for every show in series folders, with a confirm dialog showing the exact blast radius
+  - **Batch Sub Check buttons** (Sub Check tab): "Fix All Wrong Default Subs" iterates every SUBFIX entry from the latest report and losslessly re-marks the right track as default (mkvpropedit or stream-copy remux); "Repair All Mobile MP4s" iterates every MOBILE | repair entry and losslessly re-muxes (faststart + hvc1, no bin_data). Both run sequentially with progress and a final summary, originals archived to the trash
+  - **Recap/preview chapter segments:** recap/previously-on and preview/next-episode chapters map to `MediaSegmentType.Recap` / `MediaSegmentType.Preview` and show in the Intros tab UI alongside intro/outro rows
+  - **Webhook run summaries:** `NotifyWebhookUrl` now POSTs a `run-finished` event (runType, converted, skipped, failed counts) for convert, redo, repair-mp4, subcheck and audit runs — failures are logged but never affect the run
+  - Auto-repair new MP4s for mobile (faststart + hvc1) documented in Settings
+  - Internal: python3 port of mp4_is_faststart (replaces hundreds of dd/od subprocesses per MP4), subcheck ffprobe calls halved (one combined call), settings-aware subcheck cache, O(1) intro-segment lookup via path HashSet
 
 - **3.2.0** — the scanner overhaul + admin UX round:
   - **Chapter-first detection:** embedded OP/ED chapters give frame-exact boundaries

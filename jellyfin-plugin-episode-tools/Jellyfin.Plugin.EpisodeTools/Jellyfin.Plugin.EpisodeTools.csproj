@@ -4,9 +4,9 @@
     <TargetFramework>net10.0</TargetFramework>
     <RootNamespace>Jellyfin.Plugin.EpisodeTools</RootNamespace>
     <AssemblyName>Jellyfin.Plugin.EpisodeTools</AssemblyName>
-    <Version>3.2.1.0</Version>
-    <AssemblyVersion>3.2.0.0</AssemblyVersion>
-    <FileVersion>3.2.0.0</FileVersion>
+    <Version>4.0.0.0</Version>
+    <AssemblyVersion>4.0.0.0</AssemblyVersion>
+    <FileVersion>4.0.0.0</FileVersion>
     <Nullable>enable</Nullable>
     <ImplicitUsings>disable</ImplicitUsings>
     <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
@@ -25,12 +25,18 @@
 
   <ItemGroup>
     <EmbeddedResource Include="Configuration\configPage.html" />
-    <!-- The two scripts live inside the DLL, so installing the plugin is just one file. -->
+    <!-- The scripts live inside the DLL, so installing the plugin is just one file. -->
     <EmbeddedResource Include="Scripts\rename_episodes.py" LogicalName="rename_episodes.py" />
     <EmbeddedResource Include="Scripts\convert_mkv_to_mp4.sh" LogicalName="convert_mkv_to_mp4.sh" />
     <EmbeddedResource Include="Scripts\clean_subs.py" LogicalName="clean_subs.py" />
     <EmbeddedResource Include="Scripts\subcheck.py" LogicalName="subcheck.py" />
     <EmbeddedResource Include="Scripts\audit.py" LogicalName="audit.py" />
+    <EmbeddedResource Include="Scripts\fetch_subs.py" LogicalName="fetch_subs.py" />
+  </ItemGroup>
+
+  <!-- Let the test project see internal members (MoovComesFirst, ChapterClassifier, etc.). -->
+  <ItemGroup>
+    <InternalsVisibleTo Include="Jellyfin.Plugin.EpisodeTools.Tests" />
   </ItemGroup>
 
 </Project>

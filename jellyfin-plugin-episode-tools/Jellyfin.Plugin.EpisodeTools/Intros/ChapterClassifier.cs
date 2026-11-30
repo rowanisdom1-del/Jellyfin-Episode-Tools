@@ -39,7 +39,7 @@ internal static class ChapterClassifier
     // Titles that mark the OP/opening itself. The [^a-z] sentinels (case-insensitive) keep
     // fragments like "props" or "copilot" from matching "op".
     private static readonly Regex IntroRegex = new(
-        @"(?i)(^|[^a-z])(op ?\d|ncop|opening|intro|theme song|title sequence|abertura|creditless opening|credit-less opening)($|[^a-z])",
+        @"(?i)(^|[^a-z])(op ?\d|nc\s*op|ncop|opening|intro|theme song|title sequence|abertura|creditless opening|credit-less opening)($|[^a-z])",
         RegexOptions.Compiled);
 
     // Titles that mark the ED/ending/credits sequence itself. The lookbehind keeps
@@ -56,6 +56,22 @@ internal static class ChapterClassifier
     // Titles that can follow an ED chapter: they end the outro window.
     private static readonly Regex OutroBounderRegex = new(
         @"(?i)(^|[^a-z])(preview|next episode|next time|post credits|post-credits|c-part|c part|pv|dansei|title card)($|[^a-z])",
+        RegexOptions.Compiled);
+
+    // Titles that mark a recap chapter.
+    private static readonly Regex RecapRegex = new(
+        @"(?i)(^|[^a-z])(recap|previously on|previously|summary|previously)(?![a-z])",
+        RegexOptions.Compiled);
+    private static readonly Regex BareRecapRegex = new(
+        @"(?i)^recap$|^previously$",
+        RegexOptions.Compiled);
+
+    // Titles that mark a preview/next-episode chapter.
+    private static readonly Regex PreviewRegex = new(
+        @"(?i)(^|[^a-z])(preview|next episode|next time|next ep|sneak peek|coming up|next)(?![a-z])",
+        RegexOptions.Compiled);
+    private static readonly Regex BarePreviewRegex = new(
+        @"(?i)^preview$|^next episode$|^next ep$|^next$",
         RegexOptions.Compiled);
 
     // Bare names ("OP", "ED", "OP2", "Ending") that the sentineled patterns above miss.
@@ -75,7 +91,7 @@ internal static class ChapterClassifier
     /// window passes the duration guards. Returns null when the file has no usable intro
     /// chapter (the caller falls back to fingerprinting).
     /// </summary>
-    public static ChapterWindow? FindIntro(
+    internal static ChapterWindow? FindIntro(
         IReadOnlyList<ChapterPoint> chapters, int minDuration, int maxDuration, double fileDuration)
     {
         return FindWindow(chapters, IsIntro, IsIntroBounder, minDuration, maxDuration, fileDuration);
@@ -85,21 +101,45 @@ internal static class ChapterClassifier
     /// Finds the first chapter whose title classifies as an ED/ending/credits. The window
     /// runs to the next bounder chapter (preview/next-episode/…) or to the end of the file.
     /// </summary>
-    public static ChapterWindow? FindOutro(
+    internal static ChapterWindow? FindOutro(
         IReadOnlyList<ChapterPoint> chapters, int minDuration, int maxDuration, double fileDuration)
     {
         return FindWindow(chapters, IsOutro, IsOutroBounder, minDuration, maxDuration, fileDuration);
     }
 
-    private static bool IsIntro(string title) => IntroRegex.IsMatch(title) || BareIntroRegex.IsMatch(title.Trim());
+    /// <summary>
+    /// Finds the first chapter whose title classifies as a recap/previously-on segment.
+    /// Returns null when no usable recap chapter is found.
+    /// </summary>
+    internal static ChapterWindow? FindRecap(
+        IReadOnlyList<ChapterPoint> chapters, int minDuration, int maxDuration, double fileDuration)
+    {
+        return FindWindow(chapters, IsRecap, IsIntroBounder, minDuration, maxDuration, fileDuration);
+    }
 
-    private static bool IsOutro(string title) => OutroRegex.IsMatch(title) || BareOutroRegex.IsMatch(title.Trim());
+    /// <summary>
+    /// Finds the first chapter whose title classifies as a preview/next-episode segment.
+    /// Returns null when no usable preview chapter is found.
+    /// </summary>
+    internal static ChapterWindow? FindPreview(
+        IReadOnlyList<ChapterPoint> chapters, int minDuration, int maxDuration, double fileDuration)
+    {
+        return FindWindow(chapters, IsPreview, IsOutroBounder, minDuration, maxDuration, fileDuration);
+    }
 
-    private static bool IsIntroBounder(string title) => IntroBounderRegex.IsMatch(title);
+    internal static bool IsIntro(string title) => IntroRegex.IsMatch(title) || BareIntroRegex.IsMatch(title.Trim());
 
-    private static bool IsOutroBounder(string title) => OutroBounderRegex.IsMatch(title);
+    internal static bool IsOutro(string title) => OutroRegex.IsMatch(title) || BareOutroRegex.IsMatch(title.Trim());
 
-    private static ChapterWindow? FindWindow(
+    internal static bool IsIntroBounder(string title) => IntroBounderRegex.IsMatch(title);
+
+    internal static bool IsOutroBounder(string title) => OutroBounderRegex.IsMatch(title);
+
+    internal static bool IsRecap(string title) => RecapRegex.IsMatch(title) || BareRecapRegex.IsMatch(title.Trim());
+
+    internal static bool IsPreview(string title) => PreviewRegex.IsMatch(title) || BarePreviewRegex.IsMatch(title.Trim());
+
+    internal static ChapterWindow? FindWindow(
         IReadOnlyList<ChapterPoint> chapters,
         Func<string, bool> isMatch,
         Func<string, bool> isBounder,
@@ -171,7 +211,7 @@ internal static class ChapterClassifier
     /// Chapter end times are derived from the next chapter's start because the stored
     /// chapter model only carries start positions.
     /// </summary>
-    public static (ChapterWindow? Intro, ChapterWindow? Outro) ClassifyStoredChapters(
+    internal static (ChapterWindow? Intro, ChapterWindow? Outro) ClassifyStoredChapters(
         IReadOnlyList<(string? Name, double Start)> stored,
         double fileDuration,
         int minDuration,
@@ -196,5 +236,5 @@ internal static class ChapterClassifier
     }
 
     /// <summary>Converts Jellyfin's stored chapter tick positions to seconds.</summary>
-    public static double TicksToSeconds(long ticks) => ticks / (double)TimeSpan.TicksPerSecond;
+    internal static double TicksToSeconds(long ticks) => ticks / (double)TimeSpan.TicksPerSecond;
 }

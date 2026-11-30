@@ -594,4 +594,122 @@ public class PluginConfiguration : BasePluginConfiguration
         get => int.TryParse(_outroWindowMinutes, out var n) && n >= 1 ? n : 4;
         set => _outroWindowMinutes = Math.Clamp(value, 1, 15).ToString(System.Globalization.CultureInfo.InvariantCulture);
     }
+
+    // ============ Subtitle Fetcher Configuration ============
+    // Backing fields kept as strings for tolerant deserialization (same pattern as above).
+    private string _fetchSources = "jimaku,subf2m,podnapisi";
+    private string _fetchLanguage = "en";
+    private string _fetchMinRating = "0";
+    private string _jimakuApiKey = string.Empty;
+
+    /// <summary>
+    /// Raw serialized value for FetchSources. Comma-separated list of sources to try in order.
+    /// The XML element name is preserved.
+    /// </summary>
+    [XmlElement("FetchSources")]
+    public string FetchSourcesRaw
+    {
+        get => _fetchSources;
+        set => _fetchSources = value ?? "jimaku,subf2m,podnapisi";
+    }
+
+    /// <summary>
+    /// Gets or sets the comma-separated list of subtitle sources to try (in order).
+    /// Default: "jimaku,subf2m,podnapisi". Jimaku requires an API key.
+    /// </summary>
+    [XmlIgnore]
+    public string FetchSources
+    {
+        get => _fetchSources ?? "jimaku,subf2m,podnapisi";
+        set => _fetchSources = value ?? "jimaku,subf2m,podnapisi";
+    }
+
+    /// <summary>
+    /// Raw serialized value for FetchLanguage. The XML element name is preserved.
+    /// </summary>
+    [XmlElement("FetchLanguage")]
+    public string FetchLanguageRaw
+    {
+        get => _fetchLanguage;
+        set => _fetchLanguage = value ?? "en";
+    }
+
+    /// <summary>
+    /// Gets or sets the target language code for subtitle fetching (e.g., "en").
+    /// </summary>
+    [XmlIgnore]
+    public string FetchLanguage
+    {
+        get => _fetchLanguage ?? "en";
+        set => _fetchLanguage = value ?? "en";
+    }
+
+    /// <summary>
+    /// Raw serialized value for FetchMinRating. The XML element name is preserved.
+    /// </summary>
+    [XmlElement("FetchMinRating")]
+    public string FetchMinRatingRaw
+    {
+        get => _fetchMinRating;
+        set => _fetchMinRating = value ?? "0";
+    }
+
+    /// <summary>
+    /// Gets or sets the minimum rating threshold for subtitle candidates (0-100 scale).
+    /// </summary>
+    [XmlIgnore]
+    public double FetchMinRating
+    {
+        get => double.TryParse(_fetchMinRating, out var n) && n >= 0 ? n : 0.0;
+        set => _fetchMinRating = Math.Max(0, value).ToString(System.Globalization.CultureInfo.InvariantCulture);
+    }
+
+    /// <summary>
+    /// Raw serialized value for JimakuApiKey. The XML element name is preserved.
+    /// </summary>
+    [XmlElement("JimakuApiKey")]
+    public string JimakuApiKeyRaw
+    {
+        get => _jimakuApiKey;
+        set => _jimakuApiKey = value ?? string.Empty;
+    }
+
+    /// <summary>
+    /// Gets or sets the Jimaku API key (Bearer token). Read from environment by the script for security.
+    /// </summary>
+    [XmlIgnore]
+    public string JimakuApiKey
+    {
+        get => _jimakuApiKey ?? string.Empty;
+        set => _jimakuApiKey = value ?? string.Empty;
+    }
+
+    // Raw serialized value for SubFetchConvertToSrt, same tolerant string pattern as above.
+    private string _subFetchConvertToSrt = "true";
+
+    /// <summary>
+    /// Raw serialized value for SubFetchConvertToSrt. The XML element name is preserved.
+    /// </summary>
+    [XmlElement("SubFetchConvertToSrt")]
+    public string SubFetchConvertToSrtRaw
+    {
+        get => _subFetchConvertToSrt;
+        set => _subFetchConvertToSrt = value ?? "true";
+    }
+
+    /// <summary>
+    /// Gets or sets whether downloaded .ass/.ssa subtitles are converted to plain .srt
+    /// before placement (default true). ASS styling overrides the player's subtitle size
+    /// setting; plain SRT lets the player render at its default size.
+    /// </summary>
+    [XmlIgnore]
+    public bool SubFetchConvertToSrt
+    {
+        get
+        {
+            var s = (_subFetchConvertToSrt ?? "true").Trim().ToLowerInvariant();
+            return !(s == "false" || s == "0" || s == "no" || s == "n" || s == "off");
+        }
+        set => _subFetchConvertToSrt = value ? "true" : "false";
+    }
 }

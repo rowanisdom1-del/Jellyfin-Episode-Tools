@@ -48,6 +48,14 @@ public class ShowPreference
     /// produces garbage (single specials, short-form content).
     /// </summary>
     public bool IntroScanEnabled { get; set; } = true;
+
+    /// <summary>
+    /// Gets or sets which segment types are published as skippable media segments for this
+    /// show. "" or "all" = everything (intro + outro + recap + preview), "intros" = intros
+    /// only, "intros+outros" = intros + outros. Default "" (all). Per-show override shown
+    /// in the Shows tab's "Skip segments" dropdown.
+    /// </summary>
+    public string SkipSegments { get; set; } = string.Empty;
 }
 
 /// <summary>

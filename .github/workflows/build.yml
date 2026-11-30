@@ -35,6 +35,12 @@ jobs:
       - name: Build
         run: dotnet build "$CSPROJ" -c Release -o out
 
+      - name: Run tests
+        run: dotnet test jellyfin-plugin-episode-tools/Jellyfin.Plugin.EpisodeTools.Tests/Jellyfin.Plugin.EpisodeTools.Tests.csproj -c Release
+
+      - name: Run Python script tests
+        run: python3 jellyfin-plugin-episode-tools/Jellyfin.Plugin.EpisodeTools.Tests/test_subcheck_cache.py -v
+
       - name: Package (DLL + meta.json in a zip)
         run: |
           set -euo pipefail
@@ -77,4 +83,9 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release create "$GITHUB_REF_NAME" "${PKG}.zip" --title "$GITHUB_REF_NAME" --generate-notes
+        run: |
+          # Idempotent: delete any existing release for this tag first, then create fresh.
+          gh release delete "$GITHUB_REF_NAME" --yes 2>/dev/null || true
+          PRERELEASE_FLAG=""
+          case "$GITHUB_REF_NAME" in *beta*|*rc*) PRERELEASE_FLAG="--prerelease";; esac
+          gh release create "$GITHUB_REF_NAME" "${PKG}.zip" --title "$GITHUB_REF_NAME" --generate-notes $PRERELEASE_FLAG

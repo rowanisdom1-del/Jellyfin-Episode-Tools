@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Net;
+using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -389,7 +391,8 @@ public class EpisodeToolsReportController : ControllerBase
             sub = p.SubtitleLanguage,
             aud = p.AudioLanguage,
             aud2 = p.AudioFallback,
-            intro = p.IntroScanEnabled
+            intro = p.IntroScanEnabled,
+            skipSegments = p.SkipSegments
         });
 
         return ContentJson(JsonSerializer.Serialize(new { prefs }));
@@ -429,10 +432,16 @@ public class EpisodeToolsReportController : ControllerBase
 
         var list = cfg.Configuration.ShowPreferences;
         var introScan = body.Intro ?? true;
+        var skipSegments = (body.Skip ?? string.Empty).Trim().ToLowerInvariant();
+        if (skipSegments is not ("" or "all" or "intros" or "intros+outros"))
+        {
+            return BadRequest("Skip segments must be empty, 'all', 'intros', or 'intros+outros'.");
+        }
+
         var existing = list.FirstOrDefault(p => string.Equals(p.Show, show, StringComparison.OrdinalIgnoreCase));
         if (existing is null)
         {
-            list.Add(new ShowPreference(show, sub, aud, audFallback) { IntroScanEnabled = introScan });
+            list.Add(new ShowPreference(show, sub, aud, audFallback) { IntroScanEnabled = introScan, SkipSegments = skipSegments });
         }
         else
         {
@@ -440,6 +449,7 @@ public class EpisodeToolsReportController : ControllerBase
             existing.AudioLanguage = aud;
             existing.AudioFallback = audFallback;
             existing.IntroScanEnabled = introScan;
+            existing.SkipSegments = skipSegments;
         }
 
         cfg.SaveConfiguration();
@@ -447,6 +457,105 @@ public class EpisodeToolsReportController : ControllerBase
             "[Episode Tools] Saved preference for '{Show}': subtitles='{Sub}', audio='{Aud}', introScan={Intro}.",
             show, sub, aud, introScan ? "on" : "off");
         return ContentText("saved");
+    }
+
+    /// <summary>
+    /// Applies the "Anime Preset" — Japanese audio + English dialogue subtitles — to all
+    /// shows found in the rename folders (series folders). This is a bulk convenience
+    /// for anime libraries where the standard is Japanese audio with English subs.
+    /// </summary>
+    [HttpPost("AnimePreset")]
+    public IActionResult ApplyAnimePreset([FromBody] AnimePresetBody body)
+    {
+        var plugin = Plugin.Instance;
+        if (plugin is null)
+        {
+            return StatusCode(500, "Plugin not initialized.");
+        }
+        var cfg = plugin.Configuration;
+        if (cfg is null)
+        {
+            return StatusCode(500, "Plugin not initialized.");
+        }
+
+        var sub = (body?.Sub ?? "en").Trim().ToLowerInvariant();
+        var aud = (body?.Aud ?? "ja").Trim().ToLowerInvariant();
+        var aud2 = (body?.Aud2 ?? "en").Trim().ToLowerInvariant();
+
+        if (sub is not ("" or "none") && sub.Length > 3)
+        {
+            return BadRequest("Subtitle language must be empty, 'none', or a 2-3 letter code.");
+        }
+        if (aud.Length > 3 || aud2.Length > 3)
+        {
+            return BadRequest("Audio languages must be empty or a 2-3 letter code.");
+        }
+
+        // Get all shows from the rename folders (series folders)
+        var folders = cfg.EffectiveRenameFolders;
+        var videoExt = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ".mkv", ".mp4", ".avi", ".m4v", ".mov", ".wmv", ".ts"
+        };
+        var options = new EnumerationOptions
+        {
+            IgnoreInaccessible = true,
+            RecurseSubdirectories = false
+        };
+
+        var shows = new List<string>();
+        foreach (var folder in folders)
+        {
+            if (folder.Length == 0 || !Directory.Exists(folder))
+            {
+                continue;
+            }
+            foreach (var showDir in Directory.EnumerateDirectories(folder, "*", options))
+            {
+                var dirKey = showDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                var name = Path.GetFileName(dirKey);
+                // Check if this show has any video files
+                bool hasVideo = false;
+                foreach (var file in SafeEnumerateFiles(showDir))
+                {
+                    if (videoExt.Contains(Path.GetExtension(file)))
+                    {
+                        hasVideo = true;
+                        break;
+                    }
+                }
+                if (hasVideo)
+                {
+                    shows.Add(name);
+                }
+            }
+        }
+
+        var list = cfg.ShowPreferences;
+        int updated = 0, added = 0;
+        foreach (var show in shows)
+        {
+            var existing = list.FirstOrDefault(p => string.Equals(p.Show, show, StringComparison.OrdinalIgnoreCase));
+            if (existing is null)
+            {
+                list.Add(new ShowPreference(show, sub, aud, aud2) { IntroScanEnabled = true });
+                added++;
+            }
+            else
+            {
+                existing.SubtitleLanguage = sub;
+                existing.AudioLanguage = aud;
+                existing.AudioFallback = aud2;
+                existing.IntroScanEnabled = true;
+                updated++;
+            }
+        }
+
+        plugin.SaveConfiguration();
+        _logger.LogInformation(
+            "[Episode Tools] Anime preset applied: {Added} added, {Updated} updated (sub='{Sub}', aud='{Aud}', aud2='{Aud2}').",
+            added, updated, sub, aud, aud2);
+        return ContentText($"Anime preset applied: {added} show(s) added, {updated} show(s) updated.");
     }
 
     private static IEnumerable<string> SafeEnumerateFiles(string dir)
@@ -645,6 +754,578 @@ public class EpisodeToolsReportController : ControllerBase
             _logger.LogWarning(ex, "[Episode Tools] Default track fix failed for {Path}.", path);
             return StatusCode(500, "Fix failed: " + ex.Message);
         }
+    }
+
+    /// <summary>
+    /// Batch-fix every episode in the latest Sub Check report that has a wrong default
+    /// subtitle track (SUBFIX entries). Processes sequentially with a progress summary.
+    /// </summary>
+    [HttpPost("SubCheckFixAllDefaults")]
+    public async Task<IActionResult> SubCheckFixAllDefaults()
+    {
+        var cfg = Plugin.Instance?.Configuration;
+        if (cfg is null)
+        {
+            return StatusCode(500, "Plugin not initialized.");
+        }
+
+        var baseDir = Plugin.Instance?.WorkFolder ?? Path.Combine(Path.GetTempPath(), "episode-tools");
+        var reportPath = Path.Combine(baseDir, "subcheck-report.txt");
+        if (!System.IO.File.Exists(reportPath))
+        {
+            return NotFound("No subtitle check report yet.");
+        }
+
+        var fixes = new List<(string Path, int Wrong, int Pick)>();
+        foreach (var line in System.IO.File.ReadLines(reportPath))
+        {
+            var cols = line.Split('\t');
+            if (cols.Length >= 3 && cols[0] == "SUBFIX")
+            {
+                var msg = cols[2];
+                var wrongMatch = System.Text.RegularExpressions.Regex.Match(msg, @"wrong=(\d+)");
+                var pickMatch = System.Text.RegularExpressions.Regex.Match(msg, @"pick=(\d+)");
+                if (wrongMatch.Success && pickMatch.Success &&
+                    int.TryParse(wrongMatch.Groups[1].Value, out var wrong) &&
+                    int.TryParse(pickMatch.Groups[1].Value, out var pick))
+                {
+                    fixes.Add((cols[1], wrong, pick));
+                }
+            }
+        }
+
+        if (fixes.Count == 0)
+        {
+            return ContentText("No wrong default subtitle tracks found in the latest report.");
+        }
+
+        var allowed = new List<string>(cfg.EffectiveRenameFolders);
+        allowed.AddRange(cfg.EffectiveConvertFolders);
+
+        int succeeded = 0, failed = 0, skipped = 0;
+        var errors = new List<string>();
+        foreach (var (path, wrong, pick) in fixes)
+        {
+            try
+            {
+                if (!System.IO.File.Exists(path))
+                {
+                    errors.Add($"{path}: file no longer exists");
+                    skipped++;
+                    continue;
+                }
+                if (!allowed.Any(root => root.Length > 0 &&
+                    path.StartsWith(root.TrimEnd('/') + "/", StringComparison.OrdinalIgnoreCase)))
+                {
+                    errors.Add($"{path}: not under configured folders");
+                    skipped++;
+                    continue;
+                }
+
+                var ext = Path.GetExtension(path).ToLowerInvariant();
+                if (ext is not (".mkv" or ".mp4" or ".m4v" or ".mov"))
+                {
+                    errors.Add($"{path}: unsupported extension");
+                    skipped++;
+                    continue;
+                }
+
+                var result = await FixDefaultTrackAsync(path, ext, wrong, pick).ConfigureAwait(false);
+                _logger.LogInformation("[Episode Tools] Batch fix default track for {Path}: {Result}", path, result);
+                succeeded++;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "[Episode Tools] Batch fix default track failed for {Path}.", path);
+                errors.Add($"{path}: {ex.Message}");
+                failed++;
+            }
+        }
+
+        var summary = $"Fixed {succeeded} of {fixes.Count} wrong default subtitle tracks. Failed: {failed}. Skipped: {skipped}.";
+        if (errors.Count > 0)
+        {
+            summary += "\nErrors:\n" + string.Join("\n", errors);
+        }
+        return ContentText(summary);
+    }
+
+    /// <summary>
+    /// Batch-repair every .mp4 in the latest Sub Check report that has mobile Direct-Play
+    /// problems (MOBILE entries ending with " | repair"). Processes sequentially with a
+    /// progress summary. Clean files are skipped; Hi10P is reported as unrepairable.
+    /// </summary>
+    [HttpPost("SubCheckRepairAllMobile")]
+    public async Task<IActionResult> SubCheckRepairAllMobile()
+    {
+        var cfg = Plugin.Instance?.Configuration;
+        if (cfg is null)
+        {
+            return StatusCode(500, "Plugin not initialized.");
+        }
+
+        var baseDir = Plugin.Instance?.WorkFolder ?? Path.Combine(Path.GetTempPath(), "episode-tools");
+        var reportPath = Path.Combine(baseDir, "subcheck-report.txt");
+        if (!System.IO.File.Exists(reportPath))
+        {
+            return NotFound("No subtitle check report yet.");
+        }
+
+        var repairs = new List<string>();
+        foreach (var line in System.IO.File.ReadLines(reportPath))
+        {
+            var cols = line.Split('\t');
+            if (cols.Length >= 3 && cols[0] == "MOBILE" && cols[2].EndsWith(" | repair", StringComparison.Ordinal))
+            {
+                repairs.Add(cols[1]);
+            }
+        }
+
+        if (repairs.Count == 0)
+        {
+            return ContentText("No mobile-repairable MP4s found in the latest report.");
+        }
+
+        var allowed = new List<string>(cfg.EffectiveRenameFolders);
+        allowed.AddRange(cfg.EffectiveConvertFolders);
+
+        int succeeded = 0, failed = 0, skipped = 0;
+        var errors = new List<string>();
+        foreach (var path in repairs)
+        {
+            try
+            {
+                if (!System.IO.File.Exists(path))
+                {
+                    errors.Add($"{path}: file no longer exists");
+                    skipped++;
+                    continue;
+                }
+                if (!allowed.Any(root => root.Length > 0 &&
+                    path.StartsWith(root.TrimEnd('/') + "/", StringComparison.OrdinalIgnoreCase)))
+                {
+                    errors.Add($"{path}: not under configured folders");
+                    skipped++;
+                    continue;
+                }
+
+                var ext = Path.GetExtension(path).ToLowerInvariant();
+                if (ext is not (".mp4" or ".m4v"))
+                {
+                    errors.Add($"{path}: only .mp4/.m4v can be repaired");
+                    skipped++;
+                    continue;
+                }
+
+                var result = await RepairMp4Async(path).ConfigureAwait(false);
+                _logger.LogInformation("[Episode Tools] Batch mobile repair for {Path}: {Result}", path, result);
+                succeeded++;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "[Episode Tools] Batch mobile repair failed for {Path}.", path);
+                errors.Add($"{path}: {ex.Message}");
+                failed++;
+            }
+        }
+
+        var summary = $"Repaired {succeeded} of {repairs.Count} mobile MP4s. Failed: {failed}. Skipped: {skipped}.";
+        if (errors.Count > 0)
+        {
+            summary += "\nErrors:\n" + string.Join("\n", errors);
+        }
+        return ContentText(summary);
+    }
+
+    /// <summary>
+    /// Batch-convert all .ass/.ssa subtitle files found in the latest Sub Check report
+    /// to plain .srt using restyle_subs.py (strips styling, lets player render at default size).
+    /// Runs sequentially with progress summary.
+    /// </summary>
+    [HttpPost("SubCheckConvertAssToSrt")]
+    [Authorize(Policy = "RequiresElevation")]
+    public async Task<IActionResult> SubCheckConvertAssToSrt()
+    {
+        var cfg = Plugin.Instance?.Configuration;
+        if (cfg is null)
+        {
+            return StatusCode(500, "Plugin not initialized.");
+        }
+
+        var baseDir = Plugin.Instance?.WorkFolder ?? Path.Combine(Path.GetTempPath(), "episode-tools");
+        var reportPath = Path.Combine(baseDir, "subcheck-report.txt");
+        if (!System.IO.File.Exists(reportPath))
+        {
+            return NotFound("No subtitle check report yet.");
+        }
+
+        // Find all episodes that have .ass/.ssa subtitle files (entries with SUBOK for .ass/.ssa)
+        var assSubs = new List<string>();
+        foreach (var line in System.IO.File.ReadLines(reportPath))
+        {
+            var cols = line.Split('\t');
+            if (cols.Length >= 4 && (cols[0] == "SUBOK" || cols[0] == "SUBWARN" || cols[0] == "SUBINFO"))
+            {
+                var msg = cols[2] + " " + cols[3];
+                // Look for .ass or .ssa extension in the message
+                if (msg.IndexOf(".ass", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    msg.IndexOf(".ssa", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    // Extract the subtitle file path if mentioned, or infer from video path
+                    var videoPath = cols[1];
+                    var videoDir = Path.GetDirectoryName(videoPath);
+                    if (!string.IsNullOrEmpty(videoDir))
+                    {
+                        // Find .ass/.ssa files next to the video
+                        foreach (var f in SafeEnumerateFiles(videoDir))
+                        {
+                            var ext = Path.GetExtension(f).ToLowerInvariant();
+                            if (ext == ".ass" || ext == ".ssa")
+                            {
+                                if (!assSubs.Contains(f, StringComparer.OrdinalIgnoreCase))
+                                {
+                                    assSubs.Add(f);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (assSubs.Count == 0)
+        {
+            return ContentText("No .ass/.ssa subtitle files found in the latest report.");
+        }
+
+        var allowed = new List<string>(cfg.EffectiveRenameFolders);
+        allowed.AddRange(cfg.EffectiveConvertFolders);
+
+        // Resolve allowed roots to real paths (symlink-safe) for path-traversal-safe comparison
+        var allowedReal = new List<string>();
+        foreach (var root in allowed)
+        {
+            if (root.Length == 0) continue;
+            try
+            {
+                var realRoot = Path.GetFullPath(root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+                if (!allowedReal.Contains(realRoot, StringComparer.OrdinalIgnoreCase))
+                    allowedReal.Add(realRoot);
+            }
+            catch { /* skip unresolvable roots */ }
+        }
+
+        // Filter to only those under configured folders (real-path, symlink-safe comparison)
+        var filtered = new List<string>();
+        foreach (var p in assSubs)
+        {
+            try
+            {
+                var realP = Path.GetFullPath(p);
+                if (allowedReal.Any(root => root.Length > 0 &&
+                    (realP.Equals(root, StringComparison.OrdinalIgnoreCase) ||
+                     realP.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))))
+                {
+                    filtered.Add(p);
+                }
+            }
+            catch { /* skip unresolvable paths */ }
+        }
+        assSubs = filtered;
+
+        if (assSubs.Count == 0)
+        {
+            return ContentText("No .ass/.ssa subtitle files under configured folders in the latest report.");
+        }
+
+        // Run restyle_subs.py convert mode on each
+        int succeeded = 0, failed = 0, skipped = 0;
+        var errors = new List<string>();
+        var results = new List<string>();
+
+        foreach (var assPath in assSubs)
+        {
+            try
+            {
+                if (!System.IO.File.Exists(assPath))
+                {
+                    errors.Add($"{assPath}: file no longer exists");
+                    skipped++;
+                    continue;
+                }
+
+                // Call restyle_subs.py convert <file>
+                var workFolder = Plugin.Instance?.WorkFolder ?? Path.Combine(Path.GetTempPath(), "episode-tools");
+                var scriptDir = Path.Combine(workFolder, "scripts");
+                var restylePath = Path.Combine(scriptDir, "restyle_subs.py");
+
+                if (!System.IO.File.Exists(restylePath))
+                {
+                    // Try to extract it
+                    try
+                    {
+                        ScriptRunner.ExtractScript("restyle_subs.py");
+                    }
+                    catch (Exception ex)
+                    {
+                        errors.Add($"{assPath}: could not unpack restyle_subs.py: {ex.Message}");
+                        failed++;
+                        continue;
+                    }
+                }
+
+                var psi = new ProcessStartInfo
+                {
+                    FileName = "python3",
+                    ArgumentList = { restylePath, "convert", assPath },
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    StandardOutputEncoding = Encoding.UTF8,
+                    StandardErrorEncoding = Encoding.UTF8
+                };
+                psi.Environment["PATH"] = Environment.GetEnvironmentVariable("PATH") + ":/usr/lib/jellyfin-ffmpeg";
+                psi.Environment["PYTHONUTF8"] = "1";
+
+                using var process = Process.Start(psi);
+                if (process == null)
+                {
+                    errors.Add($"{assPath}: failed to start restyle_subs.py");
+                    failed++;
+                    continue;
+                }
+
+                var output = await process.StandardOutput.ReadToEndAsync();
+                var stderr = await process.StandardError.ReadToEndAsync();
+                await process.WaitForExitAsync();
+
+                var lastLine = output.Trim().Split('\n').LastOrDefault() ?? "";
+                if (process.ExitCode == 0 && lastLine.StartsWith("Converted"))
+                {
+                    succeeded++;
+                    results.Add($"{assPath}: {lastLine}");
+                }
+                else
+                {
+                    failed++;
+                    var err = string.IsNullOrWhiteSpace(stderr) ? output : stderr;
+                    errors.Add($"{assPath}: {err.Trim()}");
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "[Episode Tools] ASS→SRT conversion failed for {Path}.", assPath);
+                errors.Add($"{assPath}: {ex.Message}");
+                failed++;
+            }
+        }
+
+        var summary = $"Converted {succeeded} of {assSubs.Count} .ass/.ssa subtitle files to .srt. Failed: {failed}. Skipped: {skipped}.";
+        if (errors.Count > 0)
+        {
+            summary += "\nErrors:\n" + string.Join("\n", errors);
+        }
+        if (results.Count > 0)
+        {
+            summary += "\n\nConverted:\n" + string.Join("\n", results);
+        }
+        return ContentText(summary);
+    }
+
+    /// <summary>
+    /// Fetches missing subtitles for a single video file. Body: {path, lang?, force?, show?, dataDir?}.
+    /// Returns the script's JSON event stream as plain text (one JSON line per event). Admin-authorized.
+    /// </summary>
+    [HttpPost("FetchSub")]
+    [Authorize(Policy = "RequiresElevation")]
+    public async Task<IActionResult> FetchSub([FromBody] FetchSubBody body)
+    {
+        var cfg = Plugin.Instance?.Configuration;
+        if (cfg is null)
+        {
+            return StatusCode(500, "Plugin not initialized.");
+        }
+
+        var path = (body.Path ?? string.Empty).Trim();
+        if (path.Length == 0 || !System.IO.File.Exists(path))
+        {
+            return NotFound("File not found.");
+        }
+
+        var allowed = new List<string>(cfg.EffectiveRenameFolders);
+        allowed.AddRange(cfg.EffectiveConvertFolders);
+        if (!allowed.Any(root => root.Length > 0 &&
+            path.StartsWith(root.TrimEnd('/') + "/", StringComparison.OrdinalIgnoreCase)))
+        {
+            return BadRequest("File is not under a configured series/scan folder.");
+        }
+
+        var lang = (body.Lang ?? cfg.FetchLanguage).Trim();
+        var force = body.Force ?? false;
+        var show = (body.Show ?? string.Empty).Trim();
+        var dataDir = (body.DataDir ?? string.Empty).Trim();
+        var sources = body.Sources ?? cfg.FetchSources;
+
+        // Stream the script output as plain text (one JSON line per event)
+        Response.ContentType = "text/plain; charset=utf-8";
+        Response.Headers["X-Content-Type-Options"] = "nosniff";
+        Response.Headers["Cache-Control"] = "no-cache";
+        Response.Headers["Connection"] = "keep-alive";
+
+        var workFolder = Plugin.Instance?.WorkFolder ?? Path.Combine(Path.GetTempPath(), "episode-tools");
+        var scriptPath = Path.Combine(workFolder, "scripts", "fetch_subs.py");
+
+        // Ensure script is extracted
+        if (!System.IO.File.Exists(scriptPath))
+        {
+            try { ScriptRunner.ExtractScript("fetch_subs.py"); }
+            catch (Exception ex)
+            {
+                return StatusCode(500, "Could not extract fetch_subs.py: " + ex.Message);
+            }
+        }
+
+        var args = new List<string>
+        {
+            "--path", path,
+            "--lang", lang,
+            "--min-rating", cfg.FetchMinRating.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            "--sources", sources
+        };
+        if (force)
+        {
+            args.Add("--force");
+        }
+        if (!string.IsNullOrWhiteSpace(show))
+        {
+            args.Add("--show");
+            args.Add(show);
+        }
+        if (!string.IsNullOrWhiteSpace(dataDir))
+        {
+            args.Add("--data-dir");
+            args.Add(dataDir);
+        }
+        else
+        {
+            args.Add("--data-dir");
+            args.Add(workFolder);
+        }
+
+        var psi = new ProcessStartInfo
+        {
+            FileName = "python3",
+            ArgumentList = { "-u" },
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8
+        };
+        psi.ArgumentList.Add(scriptPath);
+        foreach (var arg in args) psi.ArgumentList.Add(arg);
+
+        var pathEnv = Environment.GetEnvironmentVariable("PATH");
+        psi.Environment["PATH"] = string.IsNullOrEmpty(pathEnv)
+            ? "/usr/local/bin:/usr/bin:/bin:/usr/lib/jellyfin-ffmpeg"
+            : pathEnv + ":/usr/lib/jellyfin-ffmpeg";
+        psi.Environment["PYTHONUTF8"] = "1";
+        if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("LANG")))
+            psi.Environment["LANG"] = "C.UTF-8";
+
+        // Pass Jimaku API key via environment
+        if (!string.IsNullOrWhiteSpace(cfg.JimakuApiKey))
+        {
+            psi.Environment["JIMAKU_API_KEY"] = cfg.JimakuApiKey;
+        }
+
+        _logger.LogInformation("[Episode Tools] Starting fetch_subs: {Args}", string.Join(' ', args));
+
+        using var process = new Process { StartInfo = psi };
+        var tail = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        process.OutputDataReceived += (_, e) =>
+        {
+            if (e.Data != null)
+            {
+                tail.Enqueue(e.Data);
+                var line = e.Data;
+                // Write each JSON line immediately to the response stream
+                var bytes = Encoding.UTF8.GetBytes(line + "\n");
+                if (Response.Body.CanWrite)
+                {
+                    try { Response.Body.WriteAsync(bytes, HttpContext.RequestAborted).AsTask().Wait(HttpContext.RequestAborted); }
+                    catch { /* client disconnected */ }
+                }
+            }
+        };
+        process.ErrorDataReceived += (_, e) =>
+        {
+            if (e.Data != null)
+            {
+                _logger.LogInformation("[Episode Tools] {Line}", e.Data);
+            }
+        };
+
+        try
+        {
+            process.Start();
+        }
+        catch (Exception ex)
+        {
+            return StatusCode(500, "Could not start fetch_subs.py: " + ex.Message);
+        }
+
+        process.StandardInput.Close();
+        process.BeginOutputReadLine();
+        process.BeginErrorReadLine();
+
+        try
+        {
+            await process.WaitForExitAsync(HttpContext.RequestAborted);
+        }
+        catch (OperationCanceledException)
+        {
+            try { process.Kill(true); } catch { }
+            throw;
+        }
+
+        if (process.ExitCode == 127)
+        {
+            return StatusCode(500, "python3 not found on this server. Install it first.");
+        }
+        if (process.ExitCode != 0)
+        {
+            // Exit 1 = "nothing found confidently" — a documented, expected outcome
+            // (see fetch_subs.py header). The JSON-lines already told the client;
+            // treating it as a hard 500 crashed the response here because the
+            // status code can no longer change after streaming started.
+            if (process.ExitCode == 1)
+            {
+                return new EmptyResult();
+            }
+            string lastLines;
+            lock (tail)
+            {
+                lastLines = string.Join(" | ", tail.TakeLast(5));
+            }
+            var message = $"fetch_subs.py ended with exit code {process.ExitCode}. Last lines: {lastLines}";
+            if (Response.HasStarted)
+            {
+                var errorLine = Encoding.UTF8.GetBytes($"{{\"type\":\"endpoint_error\",\"exit_code\":{process.ExitCode},\"message\":{System.Text.Json.JsonSerializer.Serialize(message)}}}\n");
+                try
+                {
+                    Response.Body.WriteAsync(errorLine, HttpContext.RequestAborted).AsTask().Wait(HttpContext.RequestAborted);
+                }
+                catch { /* client disconnected */ }
+                return new EmptyResult();
+            }
+            return StatusCode(500, message);
+        }
+
+        return new EmptyResult();
     }
 
     private async Task<string> FixDefaultTrackAsync(string path, string ext, int wrongRel, int pickRel)
@@ -1154,7 +1835,7 @@ public class EpisodeToolsReportController : ControllerBase
     /// True when the file's moov index sits before its mdat (faststart). Scans the
     /// top-level MP4 box list directly — ffprobe does not expose the box layout.
     /// </summary>
-    private static bool MoovComesFirst(string path)
+    internal static bool MoovComesFirst(string path)
     {
         try
         {
@@ -1219,9 +1900,59 @@ public class EpisodeToolsReportController : ControllerBase
     }
 
     /// <summary>
-    /// Lists the trash archive: one entry per group folder with manifest metadata (original
-    /// path, size, trashed date) plus unmanifested stray files.
+    /// Validates a webhook URL for import: must be HTTPS, not a loopback/private/link-local
+    /// address. Rejects URLs pointing to private IP ranges (RFC1918, 169.254.0.0/16, 127.0.0.0/8).
     /// </summary>
+    private static string ValidateWebhookUrl(string url)
+    {
+        if (string.IsNullOrWhiteSpace(url))
+        {
+            return string.Empty;
+        }
+
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri))
+        {
+            return string.Empty;
+        }
+
+        if (!string.Equals(uri.Scheme, "https", StringComparison.OrdinalIgnoreCase))
+        {
+            return string.Empty;
+        }
+
+        var host = uri.Host;
+        if (IPAddress.TryParse(host, out var ip))
+        {
+            var bytes = ip.GetAddressBytes();
+            // Loopback: 127.0.0.0/8
+            if (bytes[0] == 127) return string.Empty;
+            // Link-local: 169.254.0.0/16
+            if (bytes.Length == 4 && bytes[0] == 169 && bytes[1] == 254) return string.Empty;
+            // Private: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16
+            if (bytes[0] == 10) return string.Empty;
+            if (bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31) return string.Empty;
+            if (bytes[0] == 192 && bytes[1] == 168) return string.Empty;
+            // IPv6 loopback / link-local / unique local
+            var isIPv6 = ip.AddressFamily == AddressFamily.InterNetworkV6;
+            if (isIPv6)
+            {
+                // Check for loopback (::1), link-local (fe80::/10), unique local (fc00::/7)
+                if (ip.Equals(IPAddress.IPv6Loopback)) return string.Empty;
+                var ipBytes = ip.GetAddressBytes();
+                if (ipBytes.Length >= 2 && ipBytes[0] == 0xFE && (ipBytes[1] & 0xC0) == 0x80) return string.Empty; // fe80::/10 link-local
+                if (ipBytes.Length >= 1 && (ipBytes[0] == 0xFC || ipBytes[0] == 0xFD)) return string.Empty; // fc00::/7 unique local
+            }
+        }
+        else
+        {
+            // Hostname - could optionally do DNS resolution and re-check, but for now allow hostnames
+            // TODO: Optionally resolve and re-validate IP
+        }
+
+        return url;
+    }
+
+    /// <summary>
     [HttpGet("Trash")]
     public IActionResult GetTrash()
     {
@@ -1408,6 +2139,167 @@ public class EpisodeToolsReportController : ControllerBase
     }
 
     /// <summary>
+    /// Exports the complete plugin configuration (settings + per-show prefs) as JSON.
+    /// Used for backup/transfer. Does not include report files or caches.
+    /// </summary>
+    [HttpGet("Config/Export")]
+    [Authorize(Policy = "RequiresElevation")]
+    public IActionResult ExportConfig()
+    {
+        var cfg = Plugin.Instance?.Configuration;
+        if (cfg is null)
+        {
+            return StatusCode(500, "Plugin not initialized.");
+        }
+
+        var export = new
+        {
+            version = "4.0.0.0",
+            exportedAt = DateTimeOffset.UtcNow,
+            settings = new
+            {
+                renameFolders = cfg.RenameFolders,
+                convertFolders = cfg.ConvertFolders,
+                deleteOriginalsAfterConvert = cfg.DeleteOriginalsAfterConvert,
+                convertUnusualAudioToAac = cfg.ConvertUnusualAudioToAac,
+                faststartOptimize = cfg.FaststartOptimize,
+                autoRepairNewMp4s = cfg.AutoRepairNewMp4s,
+                dropSignsSongs = cfg.DropSignsSongs,
+                dropGarbageSubs = cfg.DropGarbageSubs,
+                pauseWhenPlayback = cfg.PauseWhenPlayback,
+                minFreeSpaceGb = cfg.MinFreeSpaceGb,
+                notifyWebhookUrl = string.IsNullOrEmpty(cfg.NotifyWebhookUrl) ? "" : "[REDACTED]",
+                introWindowMinutes = cfg.IntroWindowMinutes,
+                introParallelism = cfg.IntroParallelism,
+                introMinDuration = cfg.IntroMinDuration,
+                introMaxDuration = cfg.IntroMaxDuration,
+                detectOutros = cfg.DetectOutros,
+                outroWindowMinutes = cfg.OutroWindowMinutes,
+            },
+            showPreferences = cfg.ShowPreferences.Select(p => new
+            {
+                show = p.Show,
+                subtitleLanguage = p.SubtitleLanguage,
+                audioLanguage = p.AudioLanguage,
+                audioFallback = p.AudioFallback,
+                introScanEnabled = p.IntroScanEnabled,
+                skipSegments = p.SkipSegments
+            }).ToList()
+        };
+
+        _logger.LogInformation("[Episode Tools] Configuration exported.");
+        return ContentJson(JsonSerializer.Serialize(export, new JsonSerializerOptions { WriteIndented = true }));
+    }
+
+    /// <summary>
+    /// Imports plugin configuration from JSON (backup/restore). Body: the exported JSON.
+    /// Validates and applies; existing show preferences are merged by show name.
+    /// </summary>
+    [HttpPost("Config/Import")]
+    [Authorize(Policy = "RequiresElevation")]
+    public async Task<IActionResult> ImportConfig([FromBody] JsonElement body)
+    {
+        var plugin = Plugin.Instance;
+        if (plugin is null)
+        {
+            return StatusCode(500, "Plugin not initialized.");
+        }
+        var cfg = plugin.Configuration;
+        if (cfg is null)
+        {
+            return StatusCode(500, "Plugin not initialized.");
+        }
+
+        try
+        {
+            // Parse settings
+            if (body.TryGetProperty("settings", out var settings))
+            {
+                if (settings.TryGetProperty("renameFolders", out var renameFolders))
+                    cfg.RenameFolders = renameFolders.Deserialize<List<string>>() ?? new List<string>();
+                if (settings.TryGetProperty("convertFolders", out var convertFolders))
+                    cfg.ConvertFolders = convertFolders.Deserialize<List<string>>() ?? new List<string>();
+                if (settings.TryGetProperty("deleteOriginalsAfterConvert", out var del))
+                    cfg.DeleteOriginalsAfterConvert = del.GetBoolean();
+                if (settings.TryGetProperty("convertUnusualAudioToAac", out var cua))
+                    cfg.ConvertUnusualAudioToAac = cua.GetBoolean();
+                if (settings.TryGetProperty("faststartOptimize", out var fs))
+                    cfg.FaststartOptimize = fs.GetBoolean();
+                if (settings.TryGetProperty("autoRepairNewMp4s", out var ar))
+                    cfg.AutoRepairNewMp4s = ar.GetBoolean();
+                if (settings.TryGetProperty("dropSignsSongs", out var dss))
+                    cfg.DropSignsSongs = dss.GetBoolean();
+                if (settings.TryGetProperty("dropGarbageSubs", out var dgs))
+                    cfg.DropGarbageSubs = dgs.GetBoolean();
+                if (settings.TryGetProperty("pauseWhenPlayback", out var pwp))
+                    cfg.PauseWhenPlayback = pwp.GetBoolean();
+                if (settings.TryGetProperty("minFreeSpaceGb", out var mfs))
+                    cfg.MinFreeSpaceGb = mfs.GetInt32();
+                if (settings.TryGetProperty("notifyWebhookUrl", out var nwu))
+                    cfg.NotifyWebhookUrl = ValidateWebhookUrl(nwu.GetString() ?? string.Empty);
+                if (settings.TryGetProperty("introWindowMinutes", out var iwm))
+                    cfg.IntroWindowMinutes = iwm.GetInt32();
+                if (settings.TryGetProperty("introParallelism", out var ip))
+                    cfg.IntroParallelism = ip.GetInt32();
+                if (settings.TryGetProperty("introMinDuration", out var imd))
+                    cfg.IntroMinDuration = imd.GetInt32();
+                if (settings.TryGetProperty("introMaxDuration", out var imx))
+                    cfg.IntroMaxDuration = imx.GetInt32();
+                if (settings.TryGetProperty("detectOutros", out var doo))
+                    cfg.DetectOutros = doo.GetBoolean();
+                if (settings.TryGetProperty("outroWindowMinutes", out var owm))
+                    cfg.OutroWindowMinutes = owm.GetInt32();
+            }
+
+            // Parse show preferences
+            if (body.TryGetProperty("showPreferences", out var showPrefs))
+            {
+                foreach (var sp in showPrefs.EnumerateArray())
+                {
+                    var show = sp.GetProperty("show").GetString()?.Trim() ?? string.Empty;
+                    if (show.Length == 0) continue;
+
+                    var sub = sp.TryGetProperty("subtitleLanguage", out var s) ? s.GetString()?.Trim().ToLowerInvariant() ?? string.Empty : string.Empty;
+                    var aud = sp.TryGetProperty("audioLanguage", out var a) ? a.GetString()?.Trim().ToLowerInvariant() ?? string.Empty : string.Empty;
+                    var aud2 = sp.TryGetProperty("audioFallback", out var af) ? af.GetString()?.Trim().ToLowerInvariant() ?? string.Empty : string.Empty;
+                    var audFallback = aud2;
+                    var introScan = sp.TryGetProperty("introScanEnabled", out var isp) ? isp.GetBoolean() : true;
+                    var skip = sp.TryGetProperty("skipSegments", out var sk) ? (sk.GetString()?.Trim().ToLowerInvariant() ?? string.Empty) : string.Empty;
+
+                    if (skip is not ("" or "all" or "intros" or "intros+outros"))
+                    {
+                        _logger.LogWarning("[Episode Tools] Import: invalid skipSegments value for {Show}: {Skip}. Using default.", show, skip);
+                    }
+
+                    var list = plugin.Configuration!.ShowPreferences;
+                    var existing = list.FirstOrDefault(p => string.Equals(p.Show, show, StringComparison.OrdinalIgnoreCase));
+                    if (existing is null)
+                    {
+                        list.Add(new ShowPreference(show, sub, aud, audFallback) { IntroScanEnabled = introScan, SkipSegments = skip });
+                    }
+                    else
+                    {
+                        existing.SubtitleLanguage = sub;
+                        existing.AudioLanguage = aud;
+                        existing.AudioFallback = aud2;
+                        existing.IntroScanEnabled = introScan;
+                        existing.SkipSegments = skip;
+                    }
+                }
+            }
+
+            plugin.SaveConfiguration();
+            _logger.LogInformation("[Episode Tools] Configuration imported.");
+            return ContentText("Configuration imported successfully.");
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "[Episode Tools] Failed to import configuration.");
+            return StatusCode(500, "Import failed due to an internal error.");
+        }
+    }
+
+    /// <summary>
     /// Returns the intro scan status plus the latest results. While a scan is running the
     /// dashboard polls every two seconds, so only the progress fields plus the result
     /// count are sent then; serializing the full intros list each poll is pure churn on
@@ -1452,6 +2344,10 @@ public class EpisodeToolsReportController : ControllerBase
                 end = r.End,
                 outroStart = r.OutroStart,
                 outroEnd = r.OutroEnd,
+                recapStart = r.RecapStart,
+                recapEnd = r.RecapEnd,
+                previewStart = r.PreviewStart,
+                previewEnd = r.PreviewEnd,
                 source = r.Source ?? "fingerprint",
                 detail = r.Detail
             })
@@ -1640,6 +2536,10 @@ public class EpisodeToolsReportController : ControllerBase
         /// <summary>Gets or sets whether the intro scanner includes this show (default true).</summary>
         [JsonPropertyName("intro")]
         public bool? Intro { get; set; }
+
+        /// <summary>Gets or sets the skip-segment mode: "" (all), "intros", or "intros+outros".</summary>
+        [JsonPropertyName("skip")]
+        public string? Skip { get; set; }
     }
 
     /// <summary>Request body for ConvertShow.</summary>
@@ -1656,6 +2556,23 @@ public class EpisodeToolsReportController : ControllerBase
         /// <summary>Gets or sets the show (folder leaf name) to scan; empty scans everything.</summary>
         [JsonPropertyName("show")]
         public string? Show { get; set; }
+    }
+
+    /// <summary>Request body for AnimePreset — applies Japanese audio + English subs to all shows
+    /// in the anime (rename) folders.</summary>
+    public sealed class AnimePresetBody
+    {
+        /// <summary>Gets or sets the subtitle language to apply (default "en" for English dialogue subs).</summary>
+        [JsonPropertyName("sub")]
+        public string? Sub { get; set; }
+
+        /// <summary>Gets or sets the audio language to apply (default "ja" for Japanese audio).</summary>
+        [JsonPropertyName("aud")]
+        public string? Aud { get; set; }
+
+        /// <summary>Gets or sets the fallback audio language (default "en").</summary>
+        [JsonPropertyName("aud2")]
+        public string? Aud2 { get; set; }
     }
 
     /// <summary>Request body for FixDefaultTrack.</summary>
@@ -1708,5 +2625,33 @@ public class EpisodeToolsReportController : ControllerBase
         /// <summary>Gets or sets the absolute video file path.</summary>
         [JsonPropertyName("path")]
         public string? Path { get; set; }
+    }
+
+    /// <summary>Request body for FetchSub.</summary>
+    public sealed class FetchSubBody
+    {
+        /// <summary>Gets or sets the absolute video file path.</summary>
+        [JsonPropertyName("path")]
+        public string? Path { get; set; }
+
+        /// <summary>Gets or sets the target language code (optional; uses config default when omitted).</summary>
+        [JsonPropertyName("lang")]
+        public string? Lang { get; set; }
+
+        /// <summary>Gets or sets whether to force re-fetch even if subtitle exists (optional; default false).</summary>
+        [JsonPropertyName("force")]
+        public bool? Force { get; set; }
+
+        /// <summary>Gets or sets the show name for search (optional).</summary>
+        [JsonPropertyName("show")]
+        public string? Show { get; set; }
+
+        /// <summary>Gets or sets the data directory for manifest (optional).</summary>
+        [JsonPropertyName("dataDir")]
+        public string? DataDir { get; set; }
+
+        /// <summary>Gets or sets comma-separated sources to try (optional; uses config default when omitted).</summary>
+        [JsonPropertyName("sources")]
+        public string? Sources { get; set; }
     }
 }

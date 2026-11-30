@@ -558,6 +558,9 @@
                                     <h3 class="epPageTitle">Settings</h3>
                                     <p class="epPageLead">Folders to watch, how MKVs are converted and where run results end up. Tasks live under Dashboard &gt; Scheduled Tasks &gt; Episode Tools; each run's output is in Dashboard &gt; Logs.</p>
                                 </div>
+                                <button type="button" class="raised button-mini epRefreshBtn" data-refresh="settings">Refresh</button>
+                                <button type="button" id="ExportConfigBtn" class="raised button-submit epRefreshBtn" style="margin-left:8px;">Export Config (JSON)</button>
+                                <button type="button" id="ImportConfigBtn" class="raised button-mini epRefreshBtn" style="margin-left:8px;">Import Config (JSON)</button>
                             </div>
 
                             <div class="verticalSection epHeroCard">
@@ -699,6 +702,31 @@
                             </div>
 
                             <div class="verticalSection">
+                                <h3 class="sectionTitle">Subtitle fetcher</h3>
+                                <div class="epInfoLine">The keyless multi-source subtitle fetcher runs from the Sub Check tab (per-episode) or can be called via API. It tries sources in order and validates each candidate with show/character fingerprinting before placing.</div>
+                                <div class="inputContainer">
+                                    <label class="inputLabel inputLabelUnfocused" for="FetchSources">Sources (comma-separated, tried in order)</label>
+                                    <input id="FetchSources" name="FetchSources" type="text" is="emby-input" />
+                                    <div class="fieldDescription">Sources to try in order. Available: jimaku (anime, needs API key), subf2m (scraping, user-proven), podnapisi (JSON API), opensubtitles (last resort, daily quota). Default: jimaku,subf2m,podnapisi</div>
+                                </div>
+                                <div class="inputContainer">
+                                    <label class="inputLabel inputLabelUnfocused" for="FetchLanguage">Target language code</label>
+                                    <input id="FetchLanguage" name="FetchLanguage" type="text" is="emby-input" />
+                                    <div class="fieldDescription">Language code for subtitles to fetch (default: en).</div>
+                                </div>
+                                <div class="inputContainer">
+                                    <label class="inputLabel inputLabelUnfocused" for="FetchMinRating">Minimum rating (0-100)</label>
+                                    <input id="FetchMinRating" name="FetchMinRating" type="number" min="0" max="100" step="1" is="emby-input" />
+                                    <div class="fieldDescription">Minimum rating threshold for candidates (default: 0). Higher values filter lower-quality matches.</div>
+                                </div>
+                                <div class="inputContainer">
+                                    <label class="inputLabel inputLabelUnfocused" for="JimakuApiKey">Jimaku API key (Bearer token)</label>
+                                    <input id="JimakuApiKey" name="JimakuApiKey" type="password" is="emby-input" autocomplete="new-password" />
+                                    <div class="fieldDescription">Jimaku API key (Bearer token) — required for Jimaku source. Stored securely; passed to the script via environment variable (never as a CLI argument). Leave empty to disable Jimaku.</div>
+                                </div>
+                            </div>
+
+                            <div class="verticalSection">
                                 <h3 class="sectionTitle">Intro scanning</h3>
                                 <div class="epInfoLine">The fast intro scanner is run from the Intros tab or with the "8. Scan intros (fast)" scheduled task. It only fingerprints the first few minutes of each episode, decodes several episodes in parallel and caches results per file.</div>
                                 <div class="inputContainer">
@@ -750,6 +778,7 @@
                                     <p class="epPageLead">Every show found in your series/scan folders. Choose the default subtitle language and default audio language per show — they apply the next time that show is converted: matching tracks are kept and flagged as the default for players.</p>
                                 </div>
                                 <button type="button" class="raised button-mini epRefreshBtn" data-refresh="shows">Refresh</button>
+                                <button type="button" id="AnimePresetBtn" class="raised button-submit epRefreshBtn" style="margin-left:8px;">Apply Anime Preset (JA audio + EN subs)</button>
                             </div>
                             <div id="ConvertStatus" class="epStatusCard">
                                 <span class="material-icons epStatusIcon" aria-hidden="true">sync</span>
@@ -769,6 +798,7 @@
                                             <th>.mkv</th>
                                             <th>Subs found</th>
                                             <th style="text-align:left;">Intro scan</th>
+                                            <th style="text-align:left;">Skip segments</th>
                                             <th style="text-align:left;">Default subtitles</th>
                                             <th style="text-align:left;">Default audio</th>
                                             <th style="text-align:left;">Audio fallback</th>
@@ -777,7 +807,7 @@
                                         </tr>
                                     </thead>
                                     <tbody id="ShowsBody">
-                                        <tr><td colspan="10">Loading…</td></tr>
+                                        <tr><td colspan="11">Loading…</td></tr>
                                     </tbody>
                                 </table>
                             </div>
@@ -818,6 +848,10 @@
                                     <p class="epPageLead">Result of the latest 5. Check subtitles task: every episode whose subtitles look wrong (signs/songs/lyrics tracks flagged as default, lyrics-heavy content, timing that flashes for ~0.5s) and why.</p>
                                 </div>
                                 <button type="button" class="raised button-mini epRefreshBtn" data-refresh="subcheck">Refresh</button>
+                                <button type="button" id="SubCheckFixAllDefaultsBtn" class="raised button-submit epRefreshBtn" style="margin-left:8px;">Fix All Wrong Default Subs</button>
+                                <button type="button" id="SubCheckRepairAllMobileBtn" class="raised button-submit epRefreshBtn" style="margin-left:8px;">Repair All Mobile MP4s</button>
+                                <button type="button" id="SubCheckFetchAllMissingBtn" class="raised button-submit epRefreshBtn" style="margin-left:8px;">Fetch All Missing</button>
+                                <button type="button" id="SubCheckConvertAssToSrtBtn" class="raised button-submit epRefreshBtn" style="margin-left:8px;">Convert ASS subs to SRT</button>
                             </div>
                             <div class="verticalSection">
                                 <h3 class="sectionTitle">Episodes with subtitle findings</h3>
@@ -875,14 +909,15 @@
                                             <th>Season</th>
                                             <th style="text-align:left;">Episode file</th>
                                             <th>Intro</th>
-                                            <th>Length</th>
                                             <th>Outro</th>
+                                            <th>Recap</th>
+                                            <th>Preview</th>
                                             <th>Source</th>
                                             <th style="text-align:left;">Override</th>
                                         </tr>
                                     </thead>
                                     <tbody id="IntrosBody">
-                                        <tr><td colspan="8">Loading…</td></tr>
+                                        <tr><td colspan="9">Loading…</td></tr>
                                     </tbody>
                                 </table>
                                 <div class="epInfoLine" style="margin-top:1em;">
@@ -1074,6 +1109,10 @@
                     document.querySelector('#IntroMaxDuration').value = (config.IntroMaxDuration !== undefined && config.IntroMaxDuration !== null) ? config.IntroMaxDuration : 120;
                     document.querySelector('#DetectOutros').checked = config.DetectOutros === true;
                     document.querySelector('#OutroWindowMinutes').value = (config.OutroWindowMinutes !== undefined && config.OutroWindowMinutes !== null) ? config.OutroWindowMinutes : 4;
+                    document.querySelector('#FetchSources').value = config.FetchSources || 'jimaku,subf2m,podnapisi';
+                    document.querySelector('#FetchLanguage').value = config.FetchLanguage || 'en';
+                    document.querySelector('#FetchMinRating').value = (config.FetchMinRating !== undefined && config.FetchMinRating !== null) ? config.FetchMinRating : 0;
+                    document.querySelector('#JimakuApiKey').value = config.JimakuApiKey || '';
                     loadOvRows(config);
                     Dashboard.hideLoadingMsg();
                 });
@@ -1120,6 +1159,11 @@
                         config.DetectOutros = document.querySelector('#DetectOutros').checked;
                         var outroWindow = parseInt(document.querySelector('#OutroWindowMinutes').value, 10);
                         config.OutroWindowMinutes = isNaN(outroWindow) ? 4 : outroWindow;
+                        config.FetchSources = document.querySelector('#FetchSources').value.trim() || 'jimaku,subf2m,podnapisi';
+                        config.FetchLanguage = document.querySelector('#FetchLanguage').value.trim() || 'en';
+                        var minRating = parseFloat(document.querySelector('#FetchMinRating').value);
+                        config.FetchMinRating = isNaN(minRating) ? 0 : minRating;
+                        config.JimakuApiKey = document.querySelector('#JimakuApiKey').value.trim();
                         var overrides = [];
                         var badRows = [];
                         document.querySelectorAll('#IntroOverrideRows .epOvRow').forEach(function (row) {
@@ -1187,6 +1231,11 @@
                 ['fr', 'French (fr)'], ['es', 'Spanish (es)'], ['it', 'Italian (it)'],
                 ['ja', 'Japanese (ja)'], ['ko', 'Korean (ko)'], ['pt', 'Portuguese (pt)']
             ];
+            var SKIP_OPTIONS = [
+                ['', 'All segments (intro + outro + recap + preview)'],
+                ['intros', 'Intros only'],
+                ['intros+outros', 'Intros + outros']
+            ];
 
             function fillSelect(sel, options, current) {
                 sel.innerHTML = '';
@@ -1203,14 +1252,14 @@
                 sel.value = has ? current : '';
             }
 
-            function savePref(show, sub, aud, aud2, intro, btn, busyEl) {
+            function savePref(show, sub, aud, aud2, intro, btn, busyEl, skip) {
                 if (btn) { btn.disabled = true; btn.textContent = '…'; }
                 else if (busyEl) { busyEl.disabled = true; }
                 ApiClient.ajax({
                     type: 'POST',
                     url: ApiClient.getUrl('EpisodeTools/ShowPrefs'),
                     dataType: 'text',
-                    data: JSON.stringify({ show: show, sub: sub, aud: aud, aud2: aud2, intro: !!intro }),
+                    data: JSON.stringify({ show: show, sub: sub, aud: aud, aud2: aud2, intro: !!intro, skip: skip || '' }),
                     contentType: 'application/json'
                 }).then(function () {
                     if (btn) {
@@ -1288,7 +1337,7 @@
                     var prefData = results[1] || { prefs: [] };
                     var prefs = {};
                     (prefData.prefs || []).forEach(function (p) {
-                        prefs[(p.show || '').toLowerCase()] = { sub: p.sub || '', aud: p.aud || '', aud2: p.aud2 || '', intro: p.intro !== false };
+                        prefs[(p.show || '').toLowerCase()] = { sub: p.sub || '', aud: p.aud || '', aud2: p.aud2 || '', intro: p.intro !== false, skip: p.skipSegments || '' };
                     });
 
                     var body = document.querySelector('#ShowsBody');
@@ -1298,7 +1347,7 @@
                         shows.length + ' show(s) found' + (data.foldersScanned ? ' in ' + data.foldersScanned + ' folder(s).' : '.');
 
                     shows.forEach(function (s) {
-                        var saved = prefs[(s.name || '').toLowerCase()] || { sub: '', aud: '', aud2: '', intro: true };
+                        var saved = prefs[(s.name || '').toLowerCase()] || { sub: '', aud: '', aud2: '', intro: true, skip: '' };
                         var tr = document.createElement('tr');
 
                         var tdName = document.createElement('td');
@@ -1327,10 +1376,17 @@
                         introCb.checked = saved.intro !== false;
                         introCb.title = 'Include this show in intro scans (uncheck to skip it)';
                         introCb.addEventListener('change', function () {
-                            savePref(s.name, selSub.value, selAud.value, selAud2.value, introCb.checked, null, introCb);
+                            savePref(s.name, selSub.value, selAud.value, selAud2.value, introCb.checked, null, introCb, selSkip ? selSkip.value : '');
                         });
                         tdIntro.appendChild(introCb);
                         tr.appendChild(tdIntro);
+
+                        var tdSkip = document.createElement('td');
+                        var selSkip = document.createElement('select');
+                        selSkip.className = 'selectEpisodeTools';
+                        fillSelect(selSkip, SKIP_OPTIONS, saved.skip);
+                        tdSkip.appendChild(selSkip);
+                        tr.appendChild(tdSkip);
 
                         var tdSub = document.createElement('td');
                         var selSub = document.createElement('select');
@@ -1360,7 +1416,7 @@
                         btn.className = 'raised button-mini emby-button';
                         btn.textContent = saved.sub || saved.aud || saved.aud2 ? 'Update' : 'Save';
                         btn.addEventListener('click', function () {
-                            savePref(s.name, selSub.value, selAud.value, selAud2.value, introCb.checked, btn);
+                            savePref(s.name, selSub.value, selAud.value, selAud2.value, introCb.checked, btn, null, selSkip.value);
                         });
                         tdBtn.appendChild(btn);
                         tr.appendChild(tdBtn);
@@ -1382,7 +1438,7 @@
                     });
 
                     if (shows.length === 0) {
-                        body.innerHTML = '<tr><td colspan="10">No shows found — check the folders on the Settings tab.</td></tr>';
+                        body.innerHTML = '<tr><td colspan="11">No shows found — check the folders on the Settings tab.</td></tr>';
                     }
                     pollStatus();
                     Dashboard.hideLoadingMsg();
@@ -1392,6 +1448,61 @@
                     Dashboard.hideLoadingMsg();
                 });
             }
+
+            /* ---------- Anime Preset button (Shows tab) ---------- */
+            document.querySelector('#AnimePresetBtn').addEventListener('click', function () {
+                var btn = this;
+                btn.disabled = true;
+                btn.textContent = '…';
+                ApiClient.ajax({
+                    type: 'GET',
+                    url: ApiClient.getUrl('EpisodeTools/Shows'),
+                    dataType: 'json'
+                }).then(function (data) {
+                    var count = (data.shows || []).length;
+                    if (count === 0) {
+                        Dashboard.alert('No shows found in the series folders.');
+                        btn.disabled = false;
+                        btn.textContent = 'Apply Anime Preset (JA audio + EN subs)';
+                        return;
+                    }
+                    if (!window.confirm(
+                            'Apply Anime Preset to ' + count + ' show(s)?\n\n' +
+                            'This will set Japanese audio (ja) + English dialogue subs (en) ' +
+                            'with English fallback (en) for ALL shows in your series folders. ' +
+                            'Existing per-show preferences will be overwritten.\n\n' +
+                            'Continue?')) {
+                        btn.disabled = false;
+                        btn.textContent = 'Apply Anime Preset (JA audio + EN subs)';
+                        return;
+                    }
+                    ApiClient.ajax({
+                        type: 'POST',
+                        url: ApiClient.getUrl('EpisodeTools/AnimePreset'),
+                        dataType: 'text',
+                        data: JSON.stringify({ sub: 'en', aud: 'ja', aud2: 'en' }),
+                        contentType: 'application/json'
+                    }).then(function (msg) {
+                        btn.textContent = 'Done ✓';
+                        setTimeout(function () {
+                            btn.textContent = 'Apply Anime Preset (JA audio + EN subs)';
+                            btn.disabled = false;
+                        }, 2000);
+                        loadShows();
+                    }).catch(function () {
+                        btn.textContent = 'Failed ✗';
+                        setTimeout(function () {
+                            btn.textContent = 'Apply Anime Preset (JA audio + EN subs)';
+                            btn.disabled = false;
+                        }, 2500);
+                        Dashboard.alert('Episode Tools: applying anime preset failed. Check the server connection and try again.');
+                    });
+                }).catch(function () {
+                    btn.disabled = false;
+                    btn.textContent = 'Apply Anime Preset (JA audio + EN subs)';
+                    Dashboard.alert('Episode Tools: could not load show count. Check the server connection and try again.');
+                });
+            });
 
             /* ---------- report tab ---------- */
             function renderReport(lines) {
@@ -1564,6 +1675,185 @@
             document.querySelector('#SubCheckFilter').addEventListener('input', applySubFilter);
             document.querySelector('#SubCheckOnlyProblems').addEventListener('change', applySubFilter);
 
+            /* ---------- batch buttons (Sub Check tab) ---------- */
+            document.querySelector('#SubCheckFixAllDefaultsBtn').addEventListener('click', function () {
+                var btn = this;
+                if (!window.confirm('Fix ALL wrong default subtitle tracks from the latest report?\n\nThis will process every episode with a SUBFIX entry sequentially. Each fix is lossless (mkvpropedit or stream-copy remux) and the original is archived in the plugin trash. This may take a while for large libraries.\n\nContinue?')) {
+                    return;
+                }
+                btn.disabled = true;
+                btn.textContent = 'Working…';
+                ApiClient.ajax({
+                    type: 'POST',
+                    url: ApiClient.getUrl('EpisodeTools/SubCheckFixAllDefaults'),
+                    dataType: 'text'
+                }).then(function (text) {
+                    btn.textContent = 'Done ✓';
+                    setTimeout(function () {
+                        btn.textContent = 'Fix All Wrong Default Subs';
+                        btn.disabled = false;
+                    }, 2000);
+                    Dashboard.alert('Episode Tools: ' + (text || 'completed'));
+                    loadSubCheck();
+                }).catch(function () {
+                    btn.textContent = 'Failed ✗';
+                    setTimeout(function () {
+                        btn.textContent = 'Fix All Wrong Default Subs';
+                        btn.disabled = false;
+                    }, 2500);
+                    Dashboard.alert('Episode Tools: batch fix failed — see Dashboard > Logs.');
+                });
+            });
+
+            document.querySelector('#SubCheckRepairAllMobileBtn').addEventListener('click', function () {
+                var btn = this;
+                if (!window.confirm('Repair ALL mobile-repairable MP4s from the latest report?\n\nThis will process every MP4 with a MOBILE | repair finding sequentially. Each repair is a lossless stream-copy remux (faststart + hvc1, no data streams). The original is archived in the plugin trash. Hi10P files are skipped (not repairable). This may take a while.\n\nContinue?')) {
+                    return;
+                }
+                btn.disabled = true;
+                btn.textContent = 'Working…';
+                ApiClient.ajax({
+                    type: 'POST',
+                    url: ApiClient.getUrl('EpisodeTools/SubCheckRepairAllMobile'),
+                    dataType: 'text'
+                }).then(function (text) {
+                    btn.textContent = 'Done ✓';
+                    setTimeout(function () {
+                        btn.textContent = 'Repair All Mobile MP4s';
+                        btn.disabled = false;
+                    }, 2000);
+                    Dashboard.alert('Episode Tools: ' + (text || 'completed'));
+                    loadSubCheck();
+                }).catch(function () {
+                    btn.textContent = 'Failed ✗';
+                    setTimeout(function () {
+                        btn.textContent = 'Repair All Mobile MP4s';
+                        btn.disabled = false;
+                    }, 2500);
+                    Dashboard.alert('Episode Tools: batch repair failed — see Dashboard > Logs.');
+                });
+            });
+
+            document.querySelector('#SubCheckFetchAllMissingBtn').addEventListener('click', function () {
+                var btn = this;
+                // Pass 1: episodes with no subtitle at all (configured language).
+                var missingRows = allSubRows.filter(function (r) {
+                    var hasSub = r.findings.some(function (f) { return f.kind === 'SUBOK'; });
+                    var hasWarn = r.findings.some(function (f) { return f.kind === 'SUBWARN' || f.kind === 'SUBFIX'; });
+                    return !hasSub && !hasWarn;
+                });
+                // Pass 2: episodes whose default (mov_text) track is broken —
+                // lyrics-heavy, broken-feeling timing, garbage, signs/songs default.
+                // Those get an external ENGLISH subtitle fallback.
+                var badQualityRows = allSubRows.filter(function (r) {
+                    return r.findings.some(function (f) { return f.kind === 'SUBWARN' || f.kind === 'SUBFIX'; });
+                });
+                if (missingRows.length === 0 && badQualityRows.length === 0) {
+                    Dashboard.alert('No episodes missing subtitles and none with a broken default track in the latest report.');
+                    return;
+                }
+                var msg = '';
+                if (missingRows.length > 0) {
+                    msg += 'Fetch subtitles for ALL ' + missingRows.length + ' episodes missing subtitles (configured language)?';
+                }
+                if (badQualityRows.length > 0) {
+                    if (msg) msg += '\n\n';
+                    msg += 'After that, fetch external ENGLISH subtitles for ' + badQualityRows.length + ' episodes whose default subtitle track looks broken (mov_text quality).';
+                }
+                msg += '\n\nEach fetch tries the configured sources in order (jimaku, subf2m, podnapisi) and validates matches with show/character fingerprinting before placing. This may take several minutes.\n\nContinue?';
+                if (!window.confirm(msg)) {
+                    return;
+                }
+                btn.disabled = true;
+                btn.textContent = 'Working…';
+                var stats = { placed: 0, notFound: 0, failed: 0 };
+                var finishBatch = function () {
+                    btn.textContent = 'Done ✓';
+                    setTimeout(function () {
+                        btn.textContent = 'Fetch All Missing';
+                        btn.disabled = false;
+                    }, 2000);
+                    Dashboard.alert('Episode Tools: Fetch All Missing completed — ' + stats.placed + ' placed, ' + stats.notFound + ' not found, ' + stats.failed + ' failed.');
+                    loadSubCheck();
+                };
+                var afterFirstPass = function () {
+                    if (badQualityRows.length === 0) { finishBatch(); return; }
+                    // Second pass: English fallback for broken default tracks.
+                    fetchBatch(badQualityRows, 'en', stats, btn, 'Fetching EN fallback ', finishBatch);
+                };
+                if (missingRows.length === 0) { afterFirstPass(); return; }
+                fetchBatch(missingRows, null, stats, btn, 'Fetching ', afterFirstPass);
+            });
+
+            function fetchBatch(rows, lang, stats, btn, labelPrefix, onDone) {
+                return fetchBatchRow(rows, 0, lang, stats, btn, labelPrefix, onDone);
+            }
+
+            function fetchBatchRow(rows, index, lang, stats, btn, labelPrefix, onDone) {
+                if (index >= rows.length) { onDone(); return; }
+                var row = rows[index];
+                btn.textContent = labelPrefix + (index + 1) + '/' + rows.length + '…';
+                var body = { path: row.path };
+                if (lang) { body.lang = lang; }
+                ApiClient.ajax({
+                    type: 'POST',
+                    url: ApiClient.getUrl('EpisodeTools/FetchSub'),
+                    dataType: 'text',
+                    data: JSON.stringify(body),
+                    contentType: 'application/json'
+                }).then(function (text) {
+                    // Parse streaming JSON-lines: each line is an event.
+                    // exit 1 (not_found) is an expected outcome and must not count
+                    // as a failure — only unexpected errors count as failed.
+                    var lines = (text || '').trim().split('\n');
+                    var placed = false;
+                    var cleanNotFound = false;
+                    for (var i = 0; i < lines.length; i++) {
+                        try {
+                            var evt = JSON.parse(lines[i]);
+                            if (evt.type === 'placed' || evt.type === 'skip') { placed = true; break; }
+                            if (evt.type === 'not_found') { cleanNotFound = true; }
+                        } catch (e) { /* ignore non-JSON lines */ }
+                    }
+                    if (placed) stats.placed++;
+                    else if (cleanNotFound) stats.notFound++;
+                    else stats.failed++;
+                    fetchBatchRow(rows, index + 1, lang, stats, btn, labelPrefix, onDone);
+                }).catch(function () {
+                    stats.failed++;
+                    fetchBatchRow(rows, index + 1, lang, stats, btn, labelPrefix, onDone);
+                });
+            }
+
+            document.querySelector('#SubCheckConvertAssToSrtBtn').addEventListener('click', function () {
+                var btn = this;
+                if (!window.confirm('Convert ALL .ass/.ssa subtitle files found in the latest report to plain .srt?\n\nThis strips ASS styling (override tags, fonts, positioning) so subtitles render at the player default size. Each .ass is kept as .ass.bak and the converted .srt is placed next to the video. This runs restyle_subs.py convert mode sequentially. This may take several minutes.\n\nContinue?')) {
+                    return;
+                }
+                btn.disabled = true;
+                btn.textContent = 'Working…';
+                ApiClient.ajax({
+                    type: 'POST',
+                    url: ApiClient.getUrl('EpisodeTools/SubCheckConvertAssToSrt'),
+                    dataType: 'text'
+                }).then(function (text) {
+                    btn.textContent = 'Done ✓';
+                    setTimeout(function () {
+                        btn.textContent = 'Convert ASS subs to SRT';
+                        btn.disabled = false;
+                    }, 2000);
+                    Dashboard.alert('Episode Tools: ' + (text || 'completed'));
+                    loadSubCheck();
+                }).catch(function () {
+                    btn.textContent = 'Failed ✗';
+                    setTimeout(function () {
+                        btn.textContent = 'Convert ASS subs to SRT';
+                        btn.disabled = false;
+                    }, 2500);
+                    Dashboard.alert('Episode Tools: ASS→SRT batch conversion failed — see Dashboard > Logs.');
+                });
+            });
+
             /* ---------- one-click default track fix (F3) ---------- */
             function parseSubFix(msg) {
                 var tail = (msg || '').split(' | ').pop() || '';
@@ -1671,7 +1961,7 @@
                     if (cols[0] === 'DUP') {
                         var key = cols[1] || '';
                         if (!dups[key]) { dups[key] = []; dupOrder.push(key); }
-                        dups[key].push({ path: cols[2] || '', size: cols[3] || '0' });
+                        dups[key].push({ path: cols[2] || '', size: parseInt(cols[3] || '0', 10) });
                     } else if (cols[0] === 'BIG') {
                         big.push({ size: cols[1] || '0', path: cols[2] || '' });
                     } else if (cols[0] === 'TOTAL') {
@@ -1692,11 +1982,51 @@
                 } else {
                     dupOrder.forEach(function (key) {
                         var parts = key.split('|');
+                        var files = dups[key];
                         var head = document.createElement('div');
                         head.style.fontWeight = 'bold';
-                        head.textContent = (parts[0] || '?') + ' S' + (parts[1] || '') + 'E' + (parts[2] || '') + ' — ' + dups[key].length + ' files';
+                        head.textContent = (parts[0] || '?') + ' S' + (parts[1] || '') + 'E' + (parts[2] || '') + ' — ' + files.length + ' files';
                         dupDiv.appendChild(head);
-                        dups[key].forEach(function (f) {
+                        files.forEach(function (f) {
+                            var row = document.createElement('div');
+                            row.style.wordBreak = 'break-all';
+                            row.style.marginLeft = '1em';
+                            row.textContent = '• ' + fmtSize(f.size) + ' — ' + f.path;
+                            dupDiv.appendChild(row);
+                        });
+
+                        // Dry-run summary: show what each action would do
+                        var dryRunDiv = document.createElement('div');
+                        dryRunDiv.style.marginLeft = '1em';
+                        dryRunDiv.style.marginBottom = '0.5em';
+                        dryRunDiv.style.fontSize = '0.85em';
+                        dryRunDiv.style.color = '#aaa';
+
+                        var sorted = files.slice().sort(function(a,b) { return a.size - b.size; });
+                        var largest = sorted[sorted.length - 1];
+                        var newest = files.slice().sort(function(a,b) {
+                            // Can't determine newest from audit data alone, assume largest is newest as fallback
+                            return a.size - b.size;
+                        })[files.length - 1];
+
+                        var summaryParts = [];
+                        // Keep largest
+                        summaryParts.push('<span style="color:#8f8">Keep largest:</span> ' + fmtSize(largest.size) + ' (' + largest.path.split('/').pop() + ')');
+                        // Keep newest (if different)
+                        if (newest.path !== largest.path) {
+                            summaryParts.push('<span style="color:#8f8">Keep newest:</span> ' + fmtSize(newest.size) + ' (' + newest.path.split('/').pop() + ')');
+                        }
+                        // Archive/delete others
+                        var archived = files.filter(function(f) { return f.path !== largest.path && f.path !== newest.path; });
+                        if (archived.length > 0) {
+                            var totalArchived = archived.reduce(function(sum, f) { return sum + f.size; }, 0);
+                            summaryParts.push('<span style="color:#f88">Archive others:</span> ' + archived.length + ' file(s), ' + fmtSize(totalArchived));
+                        }
+
+                        dryRunDiv.innerHTML = summaryParts.join(' | ');
+                        dupDiv.appendChild(dryRunDiv);
+
+                        files.forEach(function (f) {
                             var row = document.createElement('div');
                             row.style.wordBreak = 'break-all';
                             row.style.marginLeft = '1em';
@@ -1987,6 +2317,24 @@
                             tdOutro.style.textAlign = 'center';
                             tr.appendChild(tdOutro);
 
+                            var tdRecap = document.createElement('td');
+                            if (r.recapStart !== undefined && r.recapStart !== null && r.recapEnd !== undefined && r.recapEnd !== null) {
+                                tdRecap.textContent = fmtClock(r.recapStart) + ' – ' + fmtClock(r.recapEnd);
+                            } else {
+                                tdRecap.textContent = '—';
+                            }
+                            tdRecap.style.textAlign = 'center';
+                            tr.appendChild(tdRecap);
+
+                            var tdPreview = document.createElement('td');
+                            if (r.previewStart !== undefined && r.previewStart !== null && r.previewEnd !== undefined && r.previewEnd !== null) {
+                                tdPreview.textContent = fmtClock(r.previewStart) + ' – ' + fmtClock(r.previewEnd);
+                            } else {
+                                tdPreview.textContent = '—';
+                            }
+                            tdPreview.style.textAlign = 'center';
+                            tr.appendChild(tdPreview);
+
                             var tdSource = document.createElement('td');
                             tdSource.style.textAlign = 'center';
                             var badge = document.createElement('span');
@@ -2015,7 +2363,7 @@
                             body.appendChild(tr);
                         });
                         if (intros.length === 0) {
-                            body.innerHTML = '<tr><td colspan="8">No intros recorded yet — run a scan.</td></tr>';
+                            body.innerHTML = '<tr><td colspan="9">No intros recorded yet — run a scan.</td></tr>';
                         }
                     }).catch(function () {
                         document.querySelector('#IntrosBody').innerHTML =
@@ -2166,6 +2514,77 @@
                     });
                 });
             }
+
+            document.querySelector('#ExportConfigBtn').addEventListener('click', function () {
+                var btn = this;
+                btn.disabled = true;
+                btn.textContent = '…';
+                ApiClient.ajax({
+                    type: 'GET',
+                    url: ApiClient.getUrl('EpisodeTools/Config/Export'),
+                    dataType: 'text'
+                }).then(function (text) {
+                    var blob = new Blob([text], { type: 'application/json' });
+                    var url = URL.createObjectURL(blob);
+                    var a = document.createElement('a');
+                    a.href = url;
+                    a.download = 'EpisodeTools-Config-' + new Date().toISOString().slice(0,10) + '.json';
+                    document.body.appendChild(a);
+                    a.click();
+                    document.body.removeChild(a);
+                    URL.revokeObjectURL(url);
+                    btn.textContent = 'Exported ✓';
+                    setTimeout(function () { btn.textContent = 'Export Config (JSON)'; btn.disabled = false; }, 2000);
+                }).catch(function () {
+                    btn.textContent = 'Failed ✗';
+                    setTimeout(function () { btn.textContent = 'Export Config (JSON)'; btn.disabled = false; }, 2500);
+                    Dashboard.alert('Episode Tools: export failed — see Dashboard > Logs.');
+                });
+            });
+
+            document.querySelector('#ImportConfigBtn').addEventListener('click', function () {
+                var btn = this;
+                var input = document.createElement('input');
+                input.type = 'file';
+                input.accept = '.json';
+                input.addEventListener('change', function () {
+                    var file = input.files[0];
+                    if (!file) return;
+                    var reader = new FileReader();
+                    reader.onload = function (e) {
+                        btn.disabled = true;
+                        btn.textContent = '…';
+                        try {
+                            var json = JSON.parse(e.target.result);
+                        } catch (err) {
+                            Dashboard.alert('Episode Tools: invalid JSON file.');
+                            btn.textContent = 'Import Config (JSON)';
+                            btn.disabled = false;
+                            return;
+                        }
+                        ApiClient.ajax({
+                            type: 'POST',
+                            url: ApiClient.getUrl('EpisodeTools/Config/Import'),
+                            dataType: 'text',
+                            data: JSON.stringify(json),
+                            contentType: 'application/json'
+                        }).then(function (text) {
+                            btn.textContent = 'Imported ✓';
+                            setTimeout(function () { btn.textContent = 'Import Config (JSON)'; btn.disabled = false; }, 2000);
+                            Dashboard.alert('Episode Tools: ' + (text || 'imported'));
+                            loadSettings();
+                        }).catch(function (xhr) {
+                            btn.textContent = 'Failed ✗';
+                            setTimeout(function () { btn.textContent = 'Import Config (JSON)'; btn.disabled = false; }, 2500);
+                            var msg = 'Episode Tools: import failed';
+                            try { msg += ' — ' + (xhr.responseText || JSON.parse(xhr).Message || ''); } catch (e) { }
+                            Dashboard.alert(msg + '. See Dashboard > Logs.');
+                        });
+                    };
+                    reader.readAsText(file);
+                });
+                input.click();
+            });
 
             /* ---------- lazy tab data + pageshow ---------- */
             function loadTabData(tab, force) {

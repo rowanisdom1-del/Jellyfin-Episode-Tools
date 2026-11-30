@@ -495,8 +495,47 @@ is_safe_codec() {
 # Reads the top-level MP4 box list and reports where the moov index sits.
 # Returns 0 when moov comes before mdat (faststart), 1 when it does not, and
 # 2 when the scan fails (the caller treats that as needing repair).
+# Uses python3 with struct.unpack when available (much faster on Pi: one process,
+# no dd/od per box). Falls back to the pure-bash dd/od implementation.
 mp4_is_faststart() {
-  local f=$1 size pos ln t have_moov=-1 have_mdat=-1
+  local f=$1
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$f" <<'PYEOF'
+import os, sys, struct
+path = sys.argv[1]
+try:
+    with open(path, "rb") as fp:
+        size = os.fstat(fp.fileno()).st_size
+        pos = 0
+        moov = mdat = None
+        while pos + 8 <= size:
+            fp.seek(pos)
+            hdr = fp.read(8)
+            if len(hdr) < 8:
+                break
+            ln = struct.unpack(">I", hdr[:4])[0]
+            typ = hdr[4:8].decode("latin1")
+            if ln == 1:
+                ln = struct.unpack(">Q", fp.read(8))[0]
+            elif ln == 0:
+                ln = size - pos
+            elif ln < 8:
+                sys.exit(2)
+            if typ == "moov" and moov is None:
+                moov = pos
+            elif typ == "mdat" and mdat is None:
+                mdat = pos
+            pos += ln
+        if moov is None:
+            sys.exit(2)
+        sys.exit(0 if (mdat is None or moov < mdat) else 1)
+except OSError:
+    sys.exit(2)
+PYEOF
+    return $?
+  fi
+  # Fallback: pure-bash dd/od implementation (slow on Pi, kept for compatibility)
+  local size pos ln t have_moov=-1 have_mdat=-1
   local -a hdr=()
   size=$(stat -c %s -- "$f") 2>/dev/null || return 2
   pos=0
@@ -527,6 +566,7 @@ mp4_is_faststart() {
 # (empty = nothing to do) and REPAIR_BLOCKED (1 = detected but not fixable
 # losslessly). Checks: moov at the end, HEVC tagged hev1 instead of hvc1,
 # data streams (bin_data), and Hi10P 10-bit H.264 (reported, not repairable).
+# Populates global variables like probe(): VCOUNT, ACOUNT, VCODECS, ACODECS, etc.
 mp4_repair_reason() {
   REPAIR_REASON=""
   REPAIR_BLOCKED=0
@@ -552,6 +592,86 @@ mp4_repair_reason() {
     [[ -n "$REPAIR_REASON" ]] && REPAIR_REASON+="; "
     REPAIR_REASON+="file contains data streams (bin_data)"
   fi
+
+  # Populate probe-like globals so the caller can reuse the data (avoids a second ffprobe).
+  # We need a full probe to get all streams for the repair remux.
+  out=$(ffprobe -v error \
+    -show_entries stream=index,codec_name,codec_type,channels:stream_tags=language,title:stream_disposition=default:format=duration \
+    -of compact=p=0:nk=0 -i "$f" 2>/dev/null) || return 1
+  [[ -n "$out" ]] || return 1
+
+  VCOUNT=0
+  ACOUNT=0
+  SUBCOUNT=0
+  PIC_SUBS=0
+  SRC_DURATION=""
+  VCODECS=()
+  ACODECS=()
+  ACHANNELS=()
+  ALANGS=()
+  AUDIO_INDICES=()
+  SUB_INDICES=()
+  SLANGS=()
+  STITLES=()
+  VIDEO_MAPS=()
+  AUDIO_MAPS=()
+  SUB_MAPS=()
+
+  while IFS= read -r line; do
+    idx=""
+    codec=""
+    type=""
+    channels=""
+    language=""
+    title=""
+
+    [[ $line =~ duration=([0-9.]+) ]] && SRC_DURATION=${BASH_REMATCH[1]}
+    idx="" ; codec="" ; type="" ; channels="" ; language="" ; title=""
+    [[ $line =~ index=([0-9]+) ]] && idx=${BASH_REMATCH[1]}
+    [[ $line =~ codec_name=([^|]+) ]] && codec=${BASH_REMATCH[1]}
+    [[ $line =~ codec_type=([a-z]+) ]] && type=${BASH_REMATCH[1]}
+    [[ $line =~ channels=([0-9]+) ]] && channels=${BASH_REMATCH[1]}
+    [[ $line =~ language=([a-z0-9]+) ]] && language=${BASH_REMATCH[1]}
+    [[ $line =~ title=([^|]+) ]] && title=${BASH_REMATCH[1]}
+
+    [[ -n "$idx" && -n "$codec" ]] || continue
+
+    case "$type" in
+      video)
+        case "$codec" in
+          mjpeg|png|bmp|gif) ;;
+          *)
+            VCOUNT=$((VCOUNT + 1))
+            VCODECS+=("$codec")
+            VIDEO_MAPS+=(-map "0:$idx")
+            ;;
+        esac
+        ;;
+      audio)
+        ACOUNT=$((ACOUNT + 1))
+        ACODECS+=("$codec")
+        ACHANNELS+=("${channels:-2}")
+        ALANGS+=("${language:-und}")
+        AUDIO_INDICES+=("$idx")
+        AUDIO_MAPS+=(-map "0:$idx")
+        ;;
+      subtitle)
+        case "$codec" in
+          subrip|srt|ass|ssa|webvtt|mov_text|text)
+            SUBCOUNT=$((SUBCOUNT + 1))
+            SUB_INDICES+=("$idx")
+            SLANGS+=("${language:-und}")
+            STITLES+=("$title")
+            SUB_MAPS+=(-map "0:$idx")
+            ;;
+          *)
+            PIC_SUBS=$((PIC_SUBS + 1))
+            ;;
+        esac
+        ;;
+    esac
+  done <<< "$out"
+
   return 0
 }
 
@@ -560,28 +680,25 @@ skipped=0
 failed=0
 total=0
 
+# One find pass per folder collects both .mkv and (when needed) .mp4 sources,
+# instead of two full tree walks over slow USB/SMB mounts. The per-file MKV
+# check for remux mode runs in the main loop below, not here.
 mapfile -d '' -t SRC_FILES_RAW < <(
-  # Repair mode looks at existing .mp4 files only (nothing to repair in an MKV
-  # losslessly — the faststart/tag problems are MP4 container problems).
-  if ! $REPAIR; then
-    for base in "${FOLDERS[@]}"; do
-      # -L follows symlinked episode files and library-view folders so files behind links
-      # are converted too; the realpath dedup below keeps the same file from appearing twice.
+  for base in "${FOLDERS[@]}"; do
+    # -L follows symlinked episode files and library-view folders so files behind links
+    # are converted too; the realpath dedup below keeps the same file from appearing twice.
+    if $REPAIR; then
+      # Repair mode looks at existing .mp4 files only (nothing to repair in an MKV
+      # losslessly — the faststart/tag problems are MP4 container problems).
+      find -L "$base" -type f -iname '*.mp4' -print0 2>/dev/null
+    elif $REMUX; then
+      # REMUX mode re-muxes existing .mp4s too; MKVs that still have an MP4 source
+      # are skipped per-file in the main loop (cheap -e test).
+      find -L "$base" -type f \( -iname '*.mkv' -o -iname '*.mp4' \) -print0 2>/dev/null
+    else
       find -L "$base" -type f -iname '*.mkv' -print0 2>/dev/null
-    done
-  fi
-  if $REMUX || $REPAIR; then
-    for base in "${FOLDERS[@]}"; do
-      while IFS= read -r -d '' mp4; do
-        # MP4s that still have an MKV source are handled by the normal pass;
-        # repair mode includes them so the mobile check can decide.
-        if $REPAIR || ! find -L "$(dirname -- "$mp4")" -maxdepth 1 \
-            -iname "$(basename -- "${mp4%.*}").mkv" -print -quit 2>/dev/null | grep -q .; then
-          printf '%s\0' "$mp4"
-        fi
-      done < <(find -L "$base" -type f -iname '*.mp4' -print0 2>/dev/null)
-    done
-  fi
+    fi
+  done
 )
 
 # Deduplicate by physical path: a symlinked tree pointing back into the real library
@@ -601,6 +718,12 @@ for src in "${SRC_FILES[@]}"; do
   if [[ "${src,,}" == *.mp4 ]]; then
     INPLACE=true
     out="$src"
+    # In REMUX mode (not REPAIR), skip MP4s that still have an MKV source — those
+    # are handled by the normal MKV pass. This per-file check replaced a separate
+    # find -L pass per MP4 during enumeration.
+    if $REMUX && ! $REPAIR && [[ -e "${src%.*}.mkv" ]]; then
+      continue
+    fi
   else
     INPLACE=false
     out="${src%.*}.mp4"
@@ -1097,7 +1220,9 @@ fi
       else
         echo "  Auto-repair: $REPAIR_REASON"
         rtmp="${out}${PART_SUFFIX}"
-        if probe "$out" && (( VCOUNT + ACOUNT > 0 )); then
+        # mp4_repair_reason already populated probe globals (VCOUNT, ACOUNT, etc.)
+        # so we can reuse them instead of calling probe() again.
+        if (( VCOUNT + ACOUNT > 0 )); then
           rmaps=("${VIDEO_MAPS[@]}" "${AUDIO_MAPS[@]}")
           rsout=0
           for i in "${SUB_INDICES[@]}"; do

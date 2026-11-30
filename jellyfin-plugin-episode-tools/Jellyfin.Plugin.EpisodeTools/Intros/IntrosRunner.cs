@@ -42,6 +42,18 @@ public sealed class IntroResult
     /// <summary>Gets or sets the detected outro/credits end (seconds), or null when none.</summary>
     public double? OutroEnd { get; set; }
 
+    /// <summary>Gets or sets the detected recap start (seconds), or null when none.</summary>
+    public double? RecapStart { get; set; }
+
+    /// <summary>Gets or sets the detected recap end (seconds), or null when none.</summary>
+    public double? RecapEnd { get; set; }
+
+    /// <summary>Gets or sets the detected preview/next-episode start (seconds), or null when none.</summary>
+    public double? PreviewStart { get; set; }
+
+    /// <summary>Gets or sets the detected preview/next-episode end (seconds), or null when none.</summary>
+    public double? PreviewEnd { get; set; }
+
     /// <summary>
     /// Where this intro came from: "override", "chapter", "fingerprint" or "skipped"
     /// (no usable segment; Detail carries the reason). Null in results written by older
@@ -182,6 +194,7 @@ internal static class IntrosRunner
         Path.Combine(Plugin.Instance?.WorkFolder ?? ".", "intros.json");
 
     private static (long Length, DateTime Modified, IReadOnlyList<IntroResult> Results, IntrosState? State)? _resultsCache;
+    private static HashSet<string>? _segmentPaths;
 
     /// <summary>
     /// True when the results file holds a usable intro or outro (one second or longer) for
@@ -189,18 +202,21 @@ internal static class IntrosRunner
     /// </summary>
     public static bool HasAnySegment(string path)
     {
-        var results = LoadResults();
-        foreach (var intro in results)
+        var (results, _) = LoadState();
+        if (_segmentPaths is null)
         {
-            if (string.Equals(intro.File, path, StringComparison.OrdinalIgnoreCase) &&
-                (intro.End - intro.Start >= 1 ||
-                 (intro.OutroStart is { } outroStart && intro.OutroEnd is { } outroEnd && outroEnd - outroStart >= 1)))
+            _segmentPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var intro in results)
             {
-                return true;
+                if (intro.End - intro.Start >= 1 ||
+                    (intro.OutroStart is { } outroStart && intro.OutroEnd is { } outroEnd && outroEnd - outroStart >= 1))
+                {
+                    _segmentPaths.Add(intro.File);
+                }
             }
         }
 
-        return false;
+        return _segmentPaths.Contains(path);
     }
 
     /// <summary>
@@ -225,6 +241,7 @@ internal static class IntrosRunner
             if (Plugin.Instance is null || !File.Exists(file))
             {
                 _resultsCache = null;
+                _segmentPaths = null;
                 return (Array.Empty<IntroResult>(), null);
             }
 
@@ -234,6 +251,8 @@ internal static class IntrosRunner
             {
                 return (cached.Results, cached.State);
             }
+
+            _segmentPaths = null;
 
             var json = File.ReadAllText(file);
             var state = System.Text.Json.JsonSerializer.Deserialize<IntrosState>(
@@ -249,6 +268,7 @@ internal static class IntrosRunner
         catch (Exception)
         {
             _resultsCache = null;
+            _segmentPaths = null;
             return (Array.Empty<IntroResult>(), null);
         }
     }
@@ -270,7 +290,7 @@ internal static class IntrosRunner
         public List<IntroResult> Intros { get; set; } = new();
     }
 
-    private sealed class Job
+    internal sealed class Job
     {
         public string Path { get; set; } = string.Empty;
 
@@ -472,6 +492,8 @@ internal static class IntrosRunner
         // boundary). Chapter boundaries come from the metadata probe's cache.
         var chapterIntro = new Dictionary<string, IntroResult>(StringComparer.OrdinalIgnoreCase);
         var chapterOutro = new Dictionary<string, (double Start, double End, string Label)>(StringComparer.OrdinalIgnoreCase);
+        var chapterRecap = new Dictionary<string, (double Start, double End, string Label)>(StringComparer.OrdinalIgnoreCase);
+        var chapterPreview = new Dictionary<string, (double Start, double End, string Label)>(StringComparer.OrdinalIgnoreCase);
         foreach (var job in jobs)
         {
             if (overrideMap.ContainsKey(job.Path) || !meta.TryGetValue(job.Path, out var m) || m.Chapters.Count < 2)
@@ -501,6 +523,20 @@ internal static class IntrosRunner
                 {
                     chapterOutro[job.Path] = (ed.Start, ed.End, ed.Label);
                 }
+            }
+
+            // Recap chapter (optional): detect recap/previously-on segments
+            var recap = ChapterClassifier.FindRecap(m.Chapters, minDuration, maxDuration, m.Duration);
+            if (recap is not null)
+            {
+                chapterRecap[job.Path] = (recap.Start, recap.End, recap.Label);
+            }
+
+            // Preview/next-episode chapter (optional): detect preview/next-episode segments
+            var preview = ChapterClassifier.FindPreview(m.Chapters, minDuration, maxDuration, m.Duration);
+            if (preview is not null)
+            {
+                chapterPreview[job.Path] = (preview.Start, preview.End, preview.Label);
             }
         }
 
@@ -636,6 +672,17 @@ internal static class IntrosRunner
                     }
                     else if (chapterIntro.TryGetValue(j.Path, out var ci))
                     {
+                        // Preserve recap/preview chapter data alongside the chapter-intro result.
+                        if (chapterRecap.TryGetValue(j.Path, out var rc))
+                        {
+                            ci.RecapStart = Math.Round(rc.Start, 2);
+                            ci.RecapEnd = Math.Round(rc.End, 2);
+                        }
+                        if (chapterPreview.TryGetValue(j.Path, out var pv))
+                        {
+                            ci.PreviewStart = Math.Round(pv.Start, 2);
+                            ci.PreviewEnd = Math.Round(pv.End, 2);
+                        }
                         found[j.Path] = ci;
                     }
                     else if (found.TryGetValue(j.Path, out var seeded))
@@ -683,7 +730,38 @@ internal static class IntrosRunner
                 }
                 else if (chapterIntro.TryGetValue(j.Path, out var ci))
                 {
+                    // Preserve recap/preview chapter data alongside the chapter-intro result.
+                    if (chapterRecap.TryGetValue(j.Path, out var rc))
+                    {
+                        ci.RecapStart = Math.Round(rc.Start, 2);
+                        ci.RecapEnd = Math.Round(rc.End, 2);
+                    }
+                    if (chapterPreview.TryGetValue(j.Path, out var pv))
+                    {
+                        ci.PreviewStart = Math.Round(pv.Start, 2);
+                        ci.PreviewEnd = Math.Round(pv.End, 2);
+                    }
                     found[j.Path] = ci;
+                }
+                else if (chapterRecap.TryGetValue(j.Path, out var rc) ||
+                         chapterPreview.TryGetValue(j.Path, out var pv))
+                {
+                    // A file with recap/preview chapters but no chapter-intro still
+                    // deserves its recap/preview segments stamped into results.
+                    var hasRecap = chapterRecap.TryGetValue(j.Path, out var rc2);
+                    var hasPreview = chapterPreview.TryGetValue(j.Path, out var pv2);
+                    found[j.Path] = new IntroResult
+                    {
+                        File = j.Path,
+                        Show = j.Show,
+                        Season = j.Season,
+                        RecapStart = hasRecap ? Math.Round(rc2.Start, 2) : null,
+                        RecapEnd = hasRecap ? Math.Round(rc2.End, 2) : null,
+                        PreviewStart = hasPreview ? Math.Round(pv2.Start, 2) : null,
+                        PreviewEnd = hasPreview ? Math.Round(pv2.End, 2) : null,
+                        Source = "chapter",
+                        Detail = "Recap/Preview chapters"
+                    };
                 }
             }
 
@@ -846,7 +924,7 @@ internal static class IntrosRunner
     private const double ChainedGapSeconds = 3;
 
     /// <summary>Consensus bounds for one episode, plus its match confidence.</summary>
-    private sealed class ConsensusBound
+    internal sealed class ConsensusBound
     {
         public double Start { get; set; }
 
@@ -859,9 +937,9 @@ internal static class IntrosRunner
         public int Total { get; set; }
     }
 
-    private sealed class MatchCluster
+    internal sealed class MatchCluster
     {
-        public List<(string A, string B, TimeRange ARange, TimeRange BRange)> Items { get; } = new();
+        public List<(string A, string B, TimeRange ARange, TimeRange BRange)> Items { get; set; } = new();
     }
 
     /// <summary>
@@ -878,10 +956,10 @@ internal static class IntrosRunner
     /// both files used to shift each file by the offset delta. A cluster that chains into
     /// a later one (recap → OP) is demoted as pre-roll and the chained cluster wins.
     /// </summary>
-    private static Dictionary<string, ConsensusBound> BuildConsensus(
+    internal static Dictionary<string, ConsensusBound> BuildConsensus(
         List<Job> queue,
         List<(string A, string B, TimeRange ARange, TimeRange BRange)> matches,
-        ILogger logger,
+        ILogger? logger,
         string context)
     {
         var result = new Dictionary<string, ConsensusBound>(StringComparer.OrdinalIgnoreCase);
@@ -1018,7 +1096,7 @@ internal static class IntrosRunner
                 result[file] = new ConsensusBound { Start = start, End = own.End, Agree = agree, Total = total };
             }
 
-            logger.LogInformation(
+            logger?.LogInformation(
                 "[Episode Tools] {Context}: {Count} episode(s) share a segment of about {Duration:0.0}s (cluster of {Pairs} pair match(es)).",
                 context,
                 bestFiles,
@@ -1035,7 +1113,7 @@ internal static class IntrosRunner
     /// (nearly) identical durations but sit adjacent on the timeline, so duration alone
     /// cannot separate them — averaging them would put every boundary mid-song.
     /// </summary>
-    private static IEnumerable<MatchCluster> SplitCluster(MatchCluster cluster)
+    internal static IEnumerable<MatchCluster> SplitCluster(MatchCluster cluster)
     {
         var items = cluster.Items;
         var n = items.Count;
@@ -1127,7 +1205,7 @@ internal static class IntrosRunner
     /// positions are deliberately ignored: offset matching (different cold-open lengths)
     /// and the outro window's per-file base offset both shift start/end between files.
     /// </summary>
-    private static List<MatchCluster> ClusterRanges(List<(string A, string B, TimeRange ARange, TimeRange BRange)> matches)
+    internal static List<MatchCluster> ClusterRanges(List<(string A, string B, TimeRange ARange, TimeRange BRange)> matches)
     {
         var clusters = new List<MatchCluster>();
         foreach (var match in matches.OrderByDescending(m => m.ARange.Duration))
@@ -1156,7 +1234,7 @@ internal static class IntrosRunner
     }
 
     /// <summary>Median of a file's own cluster ranges — each file keeps its own coordinates.</summary>
-    private static (double Start, double End) MedianRangeForFile(MatchCluster cluster, string file)
+    internal static (double Start, double End) MedianRangeForFile(MatchCluster cluster, string file)
     {
         var starts = new List<double>();
         var ends = new List<double>();
@@ -1177,7 +1255,7 @@ internal static class IntrosRunner
         return (Median(starts), Median(ends));
     }
 
-    private static double Median(List<double> values)
+    internal static double Median(List<double> values)
     {
         if (values.Count == 0)
         {
@@ -2590,7 +2668,7 @@ internal static class IntrosRunner
     }
 
     /// <summary>Range of contiguous time.</summary>
-    private sealed class TimeRange : IComparable
+    internal sealed class TimeRange : IComparable
     {
         public TimeRange()
         {
